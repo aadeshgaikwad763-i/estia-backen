@@ -5,6 +5,7 @@ const Food = require('../models/Food');
 const Order = require('../models/Order');
 const Counter = require('../models/Counter');
 const User = require('../models/User');
+const College = require('../models/College');
 const OrderStatusHistory = require('../models/OrderStatusHistory');
 const notifications = require('./notificationService');
 const { supportsTransactions, withTransaction } = require('../utils/mongoTransactions');
@@ -198,6 +199,16 @@ async function createOrder({ collegeId, customer, items, location, notes, idempo
       changedByRole: customer.role,
       reason: '',
     }, options);
+    await College.updateOne(
+      { _id: collegeId, registeredVia: 'self', activated: false },
+      { $set: { activated: true, lastOrderAt: new Date() } },
+      options
+    );
+    await College.updateOne(
+      { _id: collegeId, registeredVia: 'self', activated: true },
+      { $set: { lastOrderAt: new Date() } },
+      options
+    );
     return order;
   };
 
@@ -247,6 +258,10 @@ async function createOrder({ collegeId, customer, items, location, notes, idempo
       changedByRole: customer.role,
       reason: '',
     });
+    await College.updateOne(
+      { _id: collegeId, registeredVia: 'self' },
+      { $set: { activated: true, lastOrderAt: new Date() } }
+    );
   } catch (err) {
     logError('[order] history write failed, removing order', err.message);
     try {

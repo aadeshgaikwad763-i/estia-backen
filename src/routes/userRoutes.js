@@ -13,5 +13,7 @@ router.get('/:id/audit', ctrl.getUserAudit);
 router.get('/:id', ctrl.getUser);
 router.patch('/:id', ctrl.updateUser);
 router.patch('/:id/status', ctrl.setUserActive);
+router.post('/:id/approve', ctrl.approveUser);
+router.post('/:id/reject', ctrl.rejectUser);
 
 module.exports = router;

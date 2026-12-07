@@ -4,6 +4,8 @@ const College = require('../models/College');
 const User = require('../models/User');
 const { TENANT_ROLES } = require('../config/roles');
 const { Validator, bodyOf, requireObjectIdParam } = require('../utils/validate');
+const Order = require('../models/Order');
+const { parsePagination, paginationMeta, escapeRegex } = require('../utils/pagination');
 
 /**
  * POST /api/platform/colleges  (requirePlatformAdmin)
@@ -29,7 +31,14 @@ const createCollege = asyncHandler(async (req, res) => {
     throw ApiError.conflict('A college with this code already exists');
   }
 
-  const college = await College.create({ name, code: normalizedCode, address: address || '' });
+  const college = await College.create({
+    name,
+    code: normalizedCode,
+    address: address || '',
+    registeredVia: 'platform',
+    activated: true,
+    trialEndsAt: null,
+  });
   res.status(201).json({ success: true, college });
 });
 
@@ -76,8 +85,82 @@ const createCollegeAdmin = asyncHandler(async (req, res) => {
  * GET /api/platform/colleges  (requirePlatformAdmin)
  */
 const listColleges = asyncHandler(async (req, res) => {
-  const colleges = await College.find().sort({ createdAt: -1 });
-  res.json({ success: true, colleges });
+  const v = new Validator();
+  const search = v.string(req.query, 'search', { max: 100 });
+  v.done();
+  const { page, limit, skip } = parsePagination(req.query);
+  const filter = {};
+  if (search) {
+    const expression = new RegExp(escapeRegex(search), 'i');
+    filter.$or = [{ name: expression }, { code: expression }];
+  }
+  const [colleges, total] = await Promise.all([
+    College.find(filter).sort({ createdAt: -1 }).skip(skip).limit(limit),
+    College.countDocuments(filter),
+  ]);
+  const collegeRows = await Promise.all(colleges.map(async (college) => {
+    const [users, orders, lastOrder] = await Promise.all([
+      User.countDocuments({ college: college._id }),
+      Order.countDocuments({ college: college._id }),
+      Order.findOne({ college: college._id }).sort({ createdAt: -1 }).select('createdAt'),
+    ]);
+    let status = 'active';
+    if (!college.isActive) status = 'suspended';
+    else if (college.registeredVia === 'self' && !college.activated) status = 'trial';
+    return {
+      id: college._id,
+      name: college.name,
+      code: college.code,
+      city: college.city || '',
+      status,
+      isActive: college.isActive,
+      registeredVia: college.registeredVia,
+      counts: { users, orders },
+      lastOrderAt: college.lastOrderAt || lastOrder?.createdAt || null,
+    };
+  }));
+  res.json({ success: true, colleges: collegeRows, pagination: paginationMeta(total, page, limit) });
 });
 
-module.exports = { createCollege, createCollegeAdmin, listColleges };
+const overview = asyncHandler(async (req, res) => {
+  const [total, active, suspended, trial, activated, users, orders, today] = await Promise.all([
+    College.countDocuments(),
+    College.countDocuments({ isActive: true }),
+    College.countDocuments({ isActive: false }),
+    College.countDocuments({ registeredVia: 'self', activated: false }),
+    College.countDocuments({ activated: true }),
+    User.aggregate([{ $group: { _id: '$role', count: { $sum: 1 } } }]),
+    Order.countDocuments(),
+    Order.countDocuments({ createdAt: { $gte: new Date(new Date().setHours(0, 0, 0, 0)) } }),
+  ]);
+  const usersByRole = {};
+  users.forEach((row) => { usersByRole[row._id] = row.count; });
+  res.json({
+    success: true,
+    counts: {
+      colleges: { total, active, suspended, trial, activated },
+      usersByRole,
+      orders: { total: orders, today },
+    },
+  });
+});
+
+const setCollegeStatus = asyncHandler(async (req, res) => {
+  requireObjectIdParam(req.params.collegeId, 'collegeId');
+  const v = new Validator();
+  const isActive = v.boolean(bodyOf(req), 'isActive', { required: true });
+  const reason = v.string(bodyOf(req), 'reason', { max: 300 });
+  v.done();
+  if (!isActive && (!reason || reason.trim().length === 0)) {
+    throw ApiError.badRequest('A suspension reason is required');
+  }
+  const college = await College.findByIdAndUpdate(
+    req.params.collegeId,
+    { $set: { isActive, suspendedReason: isActive ? '' : reason } },
+    { new: true, runValidators: true }
+  );
+  if (!college) throw ApiError.notFound('College not found');
+  res.json({ success: true, college: { id: college._id, isActive: college.isActive, suspendedReason: college.suspendedReason } });
+});
+
+module.exports = { createCollege, createCollegeAdmin, listColleges, overview, setCollegeStatus };

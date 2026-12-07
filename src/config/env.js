@@ -71,6 +71,14 @@ const env = {
   // e.g. my-project.firebasestorage.app  (needs FIREBASE_PROJECT_ID + service account)
   firebaseStorageBucket: process.env.FIREBASE_STORAGE_BUCKET || '',
 
+  collegeRegisterRateLimitMax: parseInt(
+    process.env.COLLEGE_REGISTER_RATE_LIMIT_MAX || (process.env.NODE_ENV === 'test' ? '100000' : '3'),
+    10
+  ),
+  trialDays: parseInt(process.env.TRIAL_DAYS || '30', 10),
+  trialStudentLimit: parseInt(process.env.TRIAL_STUDENT_LIMIT || '50', 10),
+  idleCollegeCleanupDays: parseInt(process.env.IDLE_COLLEGE_CLEANUP_DAYS || '90', 10),
+
   bcryptSaltRounds: parseInt(process.env.BCRYPT_SALT_ROUNDS || '12', 10),
 
   platformAdminEmail: process.env.PLATFORM_ADMIN_EMAIL,

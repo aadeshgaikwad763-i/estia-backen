@@ -8,7 +8,7 @@ const env = require('../config/env');
  */
 function classify(err) {
   if (err.isApiError === true) {
-    return { status: err.statusCode, message: err.message, details: err.details };
+    return { status: err.statusCode, message: err.message, details: err.details, code: err.code };
   }
   // Malformed JSON body
   if (err.type === 'entity.parse.failed') {
@@ -49,7 +49,7 @@ function classify(err) {
 
 // eslint-disable-next-line no-unused-vars
 function errorHandler(err, req, res, next) {
-  const { status, message, details } = classify(err);
+  const { status, message, details, code } = classify(err);
 
   if (status >= 500 && env.nodeEnv !== 'test') {
     // eslint-disable-next-line no-console
@@ -57,6 +57,7 @@ function errorHandler(err, req, res, next) {
   }
 
   const body = { success: false, message };
+  if (code) body.code = code;
   if (details && details.length !== 0) body.details = details;
   res.status(status).json(body);
 }

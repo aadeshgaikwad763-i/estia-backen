@@ -20,6 +20,8 @@ const canteenRoutes = require('./routes/canteenRoutes');
 const deliveryRoutes = require('./routes/deliveryRoutes');
 const notificationRoutes = require('./routes/notificationRoutes');
 const metaRoutes = require('./routes/metaRoutes');
+const publicRoutes = require('./routes/publicRoutes');
+const collegeRoutes = require('./routes/collegeRoutes');
 const { errorHandler, notFoundHandler } = require('./middleware/errorHandler');
 const { isDbReady } = require('./config/db');
 const env = require('./config/env');
@@ -79,6 +81,8 @@ app.get('/health', (req, res) => {
 });
 
 app.use('/api/meta', metaRoutes);
+app.use('/api/public', publicRoutes);
+app.use('/api/college', collegeRoutes);
 app.use('/api/auth', authRoutes);
 app.use('/api/platform', platformRoutes);
 app.use('/api/notices', noticeRoutes);

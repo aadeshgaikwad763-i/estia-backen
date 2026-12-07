@@ -13,6 +13,7 @@
     "lint": "eslint src tests",
     "test:unit": "cross-env NODE_ENV=test jest tests/unit",
     "seed:demo": "node src/scripts/seedDemo.js",
+    "cleanup:colleges": "node src/scripts/cleanupIdleColleges.js",
     "lint:fix": "eslint src tests --fix",
     "check": "npm run lint && npm test"
   },

@@ -607,3 +607,21 @@ Best sellers among DELIVERED orders → `{ "success": true, "foods": [ { "foodId
 `201 { success: true, image: "/uploads/foods/<collegeId>/<random>.jpg" }`. Send that string as `image` in `POST/PUT /api/foods`.
 Type is detected from file bytes (SVG/other rejected, 400). Files are served publicly (random 128-bit names) from `GET /uploads/...`;
 clients resolve the relative path against the server origin. Storage dir = `UPLOAD_DIR` (use a persistent volume in production). Rate limit 60 uploads / 15 min / IP.
+
+## Self-service colleges and college administration
+
+- `POST /api/public/colleges/register` (public, rate limited): body
+  `{ collegeName, city, adminName, email, password, firebaseIdToken, confirmDuplicateName? }`.
+  Verifies a fresh Firebase phone token server-side and creates a self-trial college plus its admin.
+  Duplicate-name confirmation is returned with machine code `COLLEGE_NAME_EXISTS`.
+- `GET /api/college/me` (admin): returns college details and trial counters.
+- `POST /api/college/regenerate-code` (admin, 5/hour): replaces the college code immediately.
+- `PATCH /api/college/settings` (admin): body `{ requireStudentApproval }`.
+- `GET /api/users?approvalStatus=pending` (admin), `POST /api/users/:id/approve`,
+  `POST /api/users/:id/reject`.
+- `GET /api/platform/overview`, `GET /api/platform/colleges`, and
+  `PATCH /api/platform/colleges/:id/status` require `platformRole=platform_admin`.
+
+Trial colleges activate on the first successful order. Trial student limits and expiry return
+machine codes `TRIAL_LIMIT_REACHED` and `TRIAL_EXPIRED`. Pending/rejected accounts are blocked
+from login, Firebase login, refresh, and protected endpoints.

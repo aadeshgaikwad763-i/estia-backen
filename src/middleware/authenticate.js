@@ -43,6 +43,12 @@ const authenticate = asyncHandler(async (req, res, next) => {
   if (!user.college || !user.college.isActive) {
     throw ApiError.unauthorized('College not found or deactivated');
   }
+  if ((user.approvalStatus || 'approved') === 'pending') {
+    throw ApiError.forbidden('Waiting for approval by your college admin');
+  }
+  if (user.approvalStatus === 'rejected') {
+    throw ApiError.forbidden('Your account was rejected by your college admin');
+  }
 
   req.user = user;
   req.tenant = {

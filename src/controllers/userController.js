@@ -14,6 +14,7 @@ const listUsers = asyncHandler(async (req, res) => {
   const v = new Validator();
   const role = v.oneOf(req.query, 'role', ALL_TENANT_ROLES);
   const status = v.oneOf(req.query, 'status', ['active', 'inactive']);
+  const approvalStatus = v.oneOf(req.query, 'approvalStatus', ['approved', 'pending', 'rejected']);
   const search = v.string(req.query, 'search', { max: 100 });
   const hasPagination = req.query.page !== undefined || req.query.limit !== undefined;
   const { page, limit, skip } = hasPagination
@@ -24,6 +25,7 @@ const listUsers = asyncHandler(async (req, res) => {
   const filter = {};
   if (role) filter.role = role;
   if (status) filter.isActive = status === 'active';
+  if (approvalStatus) filter.approvalStatus = approvalStatus;
   if (search) {
     const expression = new RegExp(escapeRegex(search), 'i');
     filter.$or = [{ name: expression }, { email: expression }];
@@ -173,4 +175,34 @@ const setUserActive = asyncHandler(async (req, res) => {
   res.json({ success: true, user: user.toSafeJSON() });
 });
 
-module.exports = { listUsers, getUser, getUserAudit, updateUser, setUserActive };
+const setApprovalStatus = asyncHandler(async (req, res) => {
+  requireObjectIdParam(req.params.id);
+  const target = await User.findOne({ _id: req.params.id, college: req.tenant.collegeId });
+  if (!target) throw ApiError.notFound('User not found');
+  if (target.platformRole) throw ApiError.forbidden('Platform administrator accounts cannot be changed here');
+  const status = req.approvalStatus;
+  const updated = await User.findOneAndUpdate(
+    { _id: target._id, college: req.tenant.collegeId },
+    { $set: { approvalStatus: status } },
+    { new: true, runValidators: true }
+  );
+  await AdminAuditLog.scopedCreate(req.tenant.collegeId, {
+    actor: req.user._id,
+    target: updated._id,
+    action: status === 'approved' ? 'USER_APPROVED' : 'USER_REJECTED',
+    changes: { approvalStatus: { from: target.approvalStatus || 'approved', to: status } },
+  });
+  res.json({ success: true, user: updated.toSafeJSON() });
+});
+
+const approveUser = asyncHandler(async (req, res) => {
+  req.approvalStatus = 'approved';
+  return setApprovalStatus(req, res);
+});
+
+const rejectUser = asyncHandler(async (req, res) => {
+  req.approvalStatus = 'rejected';
+  return setApprovalStatus(req, res);
+});
+
+module.exports = { listUsers, getUser, getUserAudit, updateUser, setUserActive, approveUser, rejectUser };

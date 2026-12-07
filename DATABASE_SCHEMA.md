@@ -97,3 +97,12 @@ See API_CONTRACT §7 (kept next to the contract so both stay in sync).
 | No status change without history | history row written right after the update; if that write fails the status is rolled back and the request fails |
 | Refresh-token single use | atomic claim `revokedAt: null → now` |
 | Exact money | integer paise, integer arithmetic only |
+
+### Self-service college fields
+`College`: `city`, `ownerPhone` (E.164, sparse unique), `ownerEmail`,
+`requireStudentApproval` (default false), `activated` (default true), `trialEndsAt`,
+`studentLimit`, `codeRotatedAt`, `registeredVia` (`platform|self`), `lastOrderAt`,
+and `suspendedReason`. Existing/platform-created colleges remain `activated=true`.
+
+`User.approvalStatus` is `approved|pending|rejected` and defaults to `approved` for
+backward compatibility. Approval changes are recorded in `AdminAuditLog`.

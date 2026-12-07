@@ -17,6 +17,7 @@ const { TENANT_ROLES, ADMIN_CREATABLE_ROLES } = require('../config/roles');
 const { Validator, bodyOf } = require('../utils/validate');
 const { supportsTransactions, withTransaction } = require('../utils/mongoTransactions');
 const firebaseIdentity = require('../services/firebaseIdentity');
+const { trialBlock } = require('../services/collegeTrial');
 
 const FIREBASE_PROVIDERS = ['phone', 'google'];
 
@@ -71,7 +72,22 @@ const register = asyncHandler(async (req, res) => {
 
   const college = await College.findOne({ code: collegeCode.toUpperCase(), isActive: true });
   if (!college) {
-    throw ApiError.badRequest('Unknown or inactive college code');
+    const err = ApiError.badRequest('Unknown or inactive college code');
+    err.code = 'COLLEGE_INACTIVE';
+    throw err;
+  }
+
+  if (college.requireStudentApproval) {
+    // trial limit still applies before creating an approval-pending account
+  }
+  const studentCount = await User.countDocuments({ college: college._id, role: TENANT_ROLES.STUDENT });
+  const trialFailure = trialBlock(college, studentCount);
+  if (trialFailure) {
+    const err = trialFailure.code === 'TRIAL_LIMIT_REACHED'
+      ? ApiError.forbidden(trialFailure.message)
+      : ApiError.forbidden(trialFailure.message);
+    err.code = trialFailure.code;
+    throw err;
   }
 
   const existing = await User.findOne({ email });
@@ -86,7 +102,17 @@ const register = asyncHandler(async (req, res) => {
     passwordHash,
     role: TENANT_ROLES.STUDENT, // forced - see comment above
     college: college._id,
+    approvalStatus: college.requireStudentApproval ? 'pending' : 'approved',
   });
+  if (college.requireStudentApproval) {
+    res.status(202).json({
+      success: true,
+      pendingApproval: true,
+      message: 'Waiting for approval by your college admin',
+      user: user.toSafeJSON(),
+    });
+    return;
+  }
   user.college = college; // populate for token signing convenience
 
   const tokens = await issueTokenPair(user, { createdByIp: req.ip });
@@ -190,6 +216,18 @@ const login = asyncHandler(async (req, res) => {
   if (!ok) throw invalidCreds();
   if (!user.isActive) throw ApiError.unauthorized('Account is deactivated');
   if (!user.college || !user.college.isActive) throw ApiError.unauthorized('College is deactivated');
+  if (user.approvalStatus === 'pending') {
+    const err = ApiError.forbidden('Waiting for approval by your college admin');
+    err.code = 'PENDING_APPROVAL';
+    throw err;
+  }
+  if (user.approvalStatus === 'rejected') throw ApiError.forbidden('Your account was rejected by your college admin');
+  if (user.approvalStatus === 'pending') {
+    const err = ApiError.forbidden('Waiting for approval by your college admin');
+    err.code = 'PENDING_APPROVAL';
+    throw err;
+  }
+  if (user.approvalStatus === 'rejected') throw ApiError.forbidden('Your account was rejected by your college admin');
 
   user.lastLoginAt = new Date();
   await user.save();
@@ -339,6 +377,12 @@ const refresh = asyncHandler(async (req, res) => {
   if (!user || !user.isActive || !user.college || !user.college.isActive) {
     throw ApiError.unauthorized('Account or college is no longer active');
   }
+  if (user.approvalStatus === 'pending') {
+    const err = ApiError.forbidden('Waiting for approval by your college admin');
+    err.code = 'PENDING_APPROVAL';
+    throw err;
+  }
+  if (user.approvalStatus === 'rejected') throw ApiError.forbidden('Your account was rejected by your college admin');
 
   let tokens;
   try {
@@ -452,4 +496,5 @@ module.exports = {
   updateMe,
   changePassword,
   createStaff,
+  issueTokenPair,
 };

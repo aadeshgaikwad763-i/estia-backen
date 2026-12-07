@@ -60,6 +60,11 @@ const userSchema = new mongoose.Schema(
       type: Boolean,
       default: true,
     },
+    approvalStatus: {
+      type: String,
+      enum: ['approved', 'pending', 'rejected'],
+      default: 'approved',
+    },
     lastLoginAt: {
       type: Date,
     },
@@ -104,6 +109,7 @@ userSchema.methods.toSafeJSON = function toSafeJSON() {
     college: this.college,
     platformRole: this.platformRole || undefined,
     isActive: this.isActive,
+    approvalStatus: this.approvalStatus || 'approved',
     createdAt: this.createdAt,
   };
 };
