@@ -1,0 +1,43 @@
+{
+  "name": "estia-backend",
+  "version": "3.1.0",
+  "description": "ESTIA multi-college backend - auth, tenant isolation, menu, orders, canteen, delivery, notifications, reports",
+  "main": "src/server.js",
+  "type": "commonjs",
+  "scripts": {
+    "start": "node src/server.js",
+    "dev": "nodemon src/server.js",
+    "test": "cross-env NODE_ENV=test jest --runInBand --detectOpenHandles",
+    "test:watch": "cross-env NODE_ENV=test jest --runInBand --watch",
+    "seed:platform-admin": "node src/scripts/seedPlatformAdmin.js",
+    "lint": "eslint src tests",
+    "test:unit": "cross-env NODE_ENV=test jest tests/unit",
+    "seed:demo": "node src/scripts/seedDemo.js",
+    "lint:fix": "eslint src tests --fix",
+    "check": "npm run lint && npm test"
+  },
+  "dependencies": {
+    "bcryptjs": "^2.4.3",
+    "cookie-parser": "^1.4.6",
+    "cors": "^2.8.5",
+    "dotenv": "^16.4.5",
+    "express": "^4.19.2",
+    "express-rate-limit": "^7.4.0",
+    "firebase-admin": "^13.10.0",
+    "helmet": "^7.1.0",
+    "jsonwebtoken": "^9.0.2",
+    "mongoose": "^8.5.0",
+    "morgan": "^1.10.0"
+  },
+  "devDependencies": {
+    "cross-env": "^7.0.3",
+    "eslint": "^8.57.0",
+    "jest": "^29.7.0",
+    "mongodb-memory-server": "^9.4.0",
+    "nodemon": "^3.1.0",
+    "supertest": "^7.0.0"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}
