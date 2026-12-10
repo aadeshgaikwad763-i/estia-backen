@@ -3,7 +3,7 @@ const ApiError = require('../utils/ApiError');
 const Order = require('../models/Order');
 const User = require('../models/User');
 const orders = require('../services/orderService');
-const { getDashboard, getSalesReport, getFoodStats } = require('../services/reportService');
+const { getDashboard, getSalesReport, getFoodStats, getFoodRatings } = require('../services/reportService');
 const { Validator, bodyOf, requireObjectIdParam } = require('../utils/validate');
 const { parsePagination, paginationMeta, escapeRegex } = require('../utils/pagination');
 const { parseBusinessDate } = require('../utils/businessTime');
@@ -60,6 +60,11 @@ const foodReport = asyncHandler(async (req, res) => {
   const { from, to } = parseRange(v, req.query);
   const foods = await getFoodStats(req.tenant.collegeId, { from, to, limit });
   res.json({ success: true, foods });
+});
+
+const foodRatings = asyncHandler(async (req, res) => {
+  const ratings = await getFoodRatings(req.tenant.collegeId);
+  res.json({ success: true, ratings });
 });
 
 // view -> which statuses it covers, and sort direction
@@ -147,6 +152,7 @@ module.exports = {
   dashboard,
   salesReport,
   foodReport,
+  foodRatings,
   listOrders,
   acceptOrder,
   rejectOrder,

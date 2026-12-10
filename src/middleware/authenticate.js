@@ -43,6 +43,11 @@ const authenticate = asyncHandler(async (req, res, next) => {
   if (!user.college || !user.college.isActive) {
     throw ApiError.unauthorized('College not found or deactivated');
   }
+  if (user.emailVerified === false) {
+    const error = ApiError.forbidden('Please verify your email before using ESTIA');
+    error.code = 'EMAIL_NOT_VERIFIED';
+    throw error;
+  }
   if ((user.approvalStatus || 'approved') === 'pending') {
     throw ApiError.forbidden('Waiting for approval by your college admin');
   }

@@ -51,7 +51,28 @@ function deliveryAction(to) {
 }
 
 const markPickedUp = deliveryAction(ORDER_STATUS.PICKED_UP);
-const markDelivered = deliveryAction(ORDER_STATUS.DELIVERED);
+const markDelivered = asyncHandler(async (req, res) => {
+  requireObjectIdParam(req.params.id);
+  const body = bodyOf(req);
+  const v = new Validator();
+  const code = v.string(body, 'pickupCode', {
+    required: true,
+    min: 4,
+    max: 4,
+    pattern: /^\d{4}$/,
+    patternMessage: 'pickupCode must be exactly 4 digits',
+  });
+  v.done();
+
+  const updated = await orders.verifyPickupCodeAndDeliver({
+    collegeId: req.tenant.collegeId,
+    orderId: req.params.id,
+    code,
+    actor: req.user,
+  });
+  const order = await orders.loadPopulated(req.tenant.collegeId, updated._id);
+  res.json({ success: true, order });
+});
 
 // GET /api/delivery/history?page=&limit=   (delivery) - orders I delivered, newest first
 const history = asyncHandler(async (req, res) => {

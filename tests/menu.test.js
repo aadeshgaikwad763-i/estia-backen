@@ -130,6 +130,12 @@ describe('Food management', () => {
     expect(upd.body.food.price).toBe(120.5);
     expect(upd.body.food.name).toBe('Pizza');
 
+    const stockAndPrep = await request(app).put(`/api/foods/${id}`).set(A(users.canteen)).send({ isLowStock: true, prepTimeMinutes: 25 });
+    expect(stockAndPrep.status).toBe(200);
+    expect(stockAndPrep.body.food.isLowStock).toBe(true);
+    expect(stockAndPrep.body.food.prepTimeMinutes).toBe(25);
+    expect((await request(app).put(`/api/foods/${id}`).set(A(users.canteen)).send({ prepTimeMinutes: 0 })).status).toBe(400);
+
     const empty = await request(app).put(`/api/foods/${id}`).set(A(users.canteen)).send({});
     expect(empty.status).toBe(400);
 
@@ -169,11 +175,11 @@ describe('Menu listing: search, category filter, availability, pagination', () =
     return { ...ctx, snacks, drinks };
   }
 
-  test('students see only available items; canteen sees all', async () => {
+  test('students can see sold-out items; availability filters remain staff-only', async () => {
     const { users } = await seedMenu();
     const student = await request(app).get('/api/foods').set(A(users.student));
-    expect(student.body.pagination.total).toBe(4);
-    expect(student.body.foods.map((f) => f.name)).not.toContain('Cold Coffee');
+    expect(student.body.pagination.total).toBe(5);
+    expect(student.body.foods.map((f) => f.name)).toContain('Cold Coffee');
 
     const canteen = await request(app).get('/api/foods').set(A(users.canteen));
     expect(canteen.body.pagination.total).toBe(5);
@@ -183,7 +189,7 @@ describe('Menu listing: search, category filter, availability, pagination', () =
 
     // a student cannot override the availability rule
     const sneaky = await request(app).get('/api/foods?available=false').set(A(users.student));
-    expect(sneaky.body.foods.length).toBe(4);
+    expect(sneaky.body.foods.length).toBe(5);
   });
 
   test('search is case-insensitive, matches name, and treats regex characters literally', async () => {
@@ -199,7 +205,7 @@ describe('Menu listing: search, category filter, availability, pagination', () =
   test('category filter', async () => {
     const { users, drinks } = await seedMenu();
     const res = await request(app).get(`/api/foods?categoryId=${drinks._id}`).set(A(users.student));
-    expect(res.body.foods.map((f) => f.name)).toEqual(['Tea']);
+    expect(res.body.foods.map((f) => f.name).sort()).toEqual(['Cold Coffee', 'Tea']);
     const bad = await request(app).get('/api/foods?categoryId=xyz').set(A(users.student));
     expect(bad.status).toBe(400);
   });
@@ -217,11 +223,18 @@ describe('Menu listing: search, category filter, availability, pagination', () =
     expect((await request(app).get('/api/foods?sort=hax').set(A(users.canteen))).status).toBe(400);
   });
 
-  test('a student gets 404 for an unavailable item by id; canteen can read it', async () => {
+  test('a student can see an unavailable item by id but cannot order it', async () => {
     const { users, drinks, college } = await seedMenu();
     const coffee = await createFoodDirect(college, drinks, { name: 'Espresso', price: 40, isAvailable: false });
-    expect((await request(app).get(`/api/foods/${coffee._id}`).set(A(users.student))).status).toBe(404);
+    const student = await request(app).get(`/api/foods/${coffee._id}`).set(A(users.student));
+    expect(student.status).toBe(200);
+    expect(student.body.food.isAvailable).toBe(false);
     expect((await request(app).get(`/api/foods/${coffee._id}`).set(A(users.canteen))).status).toBe(200);
+    const order = await request(app).post('/api/orders').set(A(users.student)).set('Idempotency-Key', 'sold-out-food-order-key').send({
+      items: [{ foodId: String(coffee._id), quantity: 1 }],
+      location: { name: 'Lab 1' },
+    });
+    expect(order.status).toBe(409);
   });
 
   test('unauthenticated -> 401', async () => {

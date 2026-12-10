@@ -7,7 +7,7 @@ const { withTenantScope } = require('../utils/tenantScope');
 const firebaseIdentitySchema = new mongoose.Schema(
   {
     uid: { type: String, required: true, trim: true },
-    providers: [{ type: String, enum: ['phone', 'google'], required: true }],
+    providers: [{ type: String, enum: ['phone', 'google', 'password'], required: true }],
     phoneNumber: { type: String, trim: true },
   },
   { _id: false }
@@ -25,6 +25,12 @@ const userSchema = new mongoose.Schema(
       required: true,
       trim: true,
       lowercase: true,
+    },
+    phone: {
+      type: String,
+      trim: true,
+      match: /^[6-9]\d{9}$/,
+      default: undefined,
     },
     passwordHash: {
       type: String,
@@ -65,11 +71,20 @@ const userSchema = new mongoose.Schema(
       enum: ['approved', 'pending', 'rejected'],
       default: 'approved',
     },
+    emailVerified: {
+      type: Boolean,
+      default: true,
+    },
     lastLoginAt: {
       type: Date,
     },
     firebaseAuth: {
       type: [firebaseIdentitySchema],
+      default: [],
+      select: false,
+    },
+    pushTokens: {
+      type: [String],
       default: [],
       select: false,
     },
@@ -105,11 +120,13 @@ userSchema.methods.toSafeJSON = function toSafeJSON() {
     id: this._id,
     name: this.name,
     email: this.email,
+    phone: this.phone || undefined,
     role: this.role,
     college: this.college,
     platformRole: this.platformRole || undefined,
     isActive: this.isActive,
     approvalStatus: this.approvalStatus || 'approved',
+    emailVerified: this.emailVerified !== false,
     createdAt: this.createdAt,
   };
 };

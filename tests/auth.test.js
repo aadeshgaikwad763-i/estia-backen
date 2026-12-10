@@ -2,26 +2,48 @@ const dbSetup = require('./setup');
 const { app, request, createCollege, createUserDirect, login, authHeader } = require('./helpers');
 const { TENANT_ROLES, PLATFORM_ROLES } = require('../src/config/roles');
 const User = require('../src/models/User');
+const firebaseIdentity = require('../src/services/firebaseIdentity');
+const registrationIdentities = new Map();
 
 beforeAll(async () => {
   await dbSetup.connect();
 });
+beforeEach(() => {
+  registrationIdentities.clear();
+  jest.spyOn(firebaseIdentity, 'verifyFirebaseIdentity').mockImplementation(async (token, provider) => {
+    const identity = registrationIdentities.get(token);
+    if (!identity || provider !== 'password') throw new Error('Test identity was not configured');
+    return identity;
+  });
+});
 afterEach(async () => {
+  jest.restoreAllMocks();
   await dbSetup.clearDatabase();
 });
 afterAll(async () => {
   await dbSetup.closeDatabase();
 });
 
+function addRegistrationIdentity(token, email, emailVerified = true) {
+  registrationIdentities.set(token, {
+    uid: `firebase-${token}`,
+    provider: 'password',
+    email,
+    emailVerified,
+  });
+}
+
 describe('Public registration security', () => {
   test('registers a new user and forces role=student even if a different role is supplied', async () => {
     const college = await createCollege({ code: 'REG1' });
+    addRegistrationIdentity('register-sneaky', 'sneaky@test.com');
 
     const res = await request(app).post('/api/auth/register').send({
       name: 'Sneaky Student',
       email: 'sneaky@test.com',
       password: 'Password123!',
       collegeCode: 'REG1',
+      firebaseIdToken: 'register-sneaky',
       role: 'admin', // attempted self-escalation
       platformRole: 'platform_admin', // attempted self-escalation
     });
@@ -37,13 +59,54 @@ describe('Public registration security', () => {
   });
 
   test('rejects registration with an unknown collegeCode', async () => {
+    addRegistrationIdentity('register-unknown', 'nobody@test.com');
     const res = await request(app).post('/api/auth/register').send({
       name: 'Nobody',
       email: 'nobody@test.com',
       password: 'Password123!',
       collegeCode: 'DOES-NOT-EXIST',
+      firebaseIdToken: 'register-unknown',
     });
     expect(res.status).toBe(400);
+  });
+
+  test('creates an unverified student without issuing tokens and rejects password login', async () => {
+    await createCollege({ code: 'VERIFY1' });
+    addRegistrationIdentity('register-unverified', 'unverified@test.com', false);
+    const response = await request(app).post('/api/auth/register').send({
+      name: 'Unverified Student',
+      email: 'unverified@test.com',
+      password: 'Password123!',
+      collegeCode: 'VERIFY1',
+      firebaseIdToken: 'register-unverified',
+    });
+
+    expect(response.status).toBe(202);
+    expect(response.body.verificationRequired).toBe(true);
+    expect(response.body.accessToken).toBeUndefined();
+    expect(response.body.refreshToken).toBeUndefined();
+    const loginResponse = await request(app).post('/api/auth/login').send({
+      email: 'unverified@test.com',
+      password: 'Password123!',
+    });
+    expect(loginResponse.status).toBe(403);
+    expect(loginResponse.body.code).toBe('EMAIL_NOT_VERIFIED');
+  });
+
+  test('authentication middleware blocks an already-issued student session if verification is later missing', async () => {
+    const college = await createCollege();
+    const { user, email, password } = await createUserDirect({ college, role: TENANT_ROLES.STUDENT });
+    const { accessToken } = await login(email, password);
+    user.emailVerified = false;
+    await user.save();
+
+    const response = await request(app)
+      .get('/api/auth/me')
+      .set(authHeader(accessToken));
+
+    expect(response.status).toBe(403);
+    expect(response.body.code).toBe('EMAIL_NOT_VERIFIED');
+    expect(response.body.message).toMatch(/verify your email/i);
   });
 
   test('rejects a public attempt to create a teacher/admin/canteen/delivery account directly', async () => {
@@ -98,6 +161,26 @@ describe('Staff creation by tenant-scoped admin', () => {
     expect(res.status).toBe(201);
     expect(res.body.user.role).toBe(TENANT_ROLES.TEACHER);
     expect(res.body.user.college.toString()).toBe(college._id.toString());
+    expect(res.body.user.emailVerified).toBe(true);
+  });
+
+  test('staff accounts are not blocked by the student email-verification rule', async () => {
+    const college = await createCollege();
+    const { email, password } = await createUserDirect({ college, role: TENANT_ROLES.ADMIN });
+    const { accessToken } = await login(email, password);
+    const created = await request(app)
+      .post('/api/auth/staff')
+      .set(authHeader(accessToken))
+      .send({ name: 'New Teacher', email: 'unverified-staff@test.com', password: 'Password123!', role: TENANT_ROLES.TEACHER });
+
+    expect(created.body.user.emailVerified).toBe(true);
+    const staffLogin = await request(app).post('/api/auth/login').send({
+      email: 'unverified-staff@test.com',
+      password: 'Password123!',
+    });
+    expect(staffLogin.status).toBe(200);
+    const profile = await request(app).get('/api/auth/me').set(authHeader(staffLogin.body.accessToken));
+    expect(profile.status).toBe(200);
   });
 
   test('a student cannot create staff accounts', async () => {
@@ -167,11 +250,13 @@ describe('Platform-only routes', () => {
 
   test('platformRole can never be set through the public register endpoint or /auth/staff', async () => {
     await createCollege({ code: 'NOPLAT' });
+    addRegistrationIdentity('register-noplat', 'noplat@test.com');
     const res = await request(app).post('/api/auth/register').send({
       name: 'X',
       email: 'noplat@test.com',
       password: 'Password123!',
       collegeCode: 'NOPLAT',
+      firebaseIdToken: 'register-noplat',
       platformRole: 'platform_admin',
     });
     const stored = await User.findById(res.body.user.id);

@@ -60,7 +60,7 @@ const env = {
     10
   ),
   firebaseProjectId: process.env.FIREBASE_PROJECT_ID || '',
-  // A Firebase ID token is only accepted if the user actually signed in (OTP / Google) within this
+  // A Firebase ID token is only accepted if the user actually signed in (email/password or Google) within this
   // many seconds. Stops a stolen/old ID token (valid up to 1h) from being exchanged for ESTIA tokens.
   firebaseMaxAuthAgeSeconds: parseInt(process.env.FIREBASE_MAX_AUTH_AGE_SECONDS || '300', 10),
 

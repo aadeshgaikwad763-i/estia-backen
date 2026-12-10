@@ -4,6 +4,7 @@ const {
 } = require('./helpers');
 const Order = require('../src/models/Order');
 const OrderStatusHistory = require('../src/models/OrderStatusHistory');
+const College = require('../src/models/College');
 
 beforeAll(() => dbSetup.connect());
 afterEach(() => dbSetup.clearDatabase());
@@ -27,13 +28,149 @@ async function placeOrder(ctx, student = ctx.users.student) {
 
 const canteen = (ctx, id, action, body = {}, user = ctx.users.canteen) =>
   request(app).post(`/api/canteen/orders/${id}/${action}`).set(A(user)).send(body);
-const delivery = (id, action, user, body = {}) =>
-  request(app).post(`/api/delivery/orders/${id}/${action}`).set(A(user)).send(body);
+async function delivery(id, action, user, body = {}) {
+  let payload = body;
+  if (action === 'deliver' && payload.pickupCode === undefined) {
+    const order = await Order.findById(id).select('+pickupCode');
+    payload = { pickupCode: order?.pickupCode };
+  }
+  return request(app).post(`/api/delivery/orders/${id}/${action}`).set(A(user)).send(payload);
+}
 const assign = (ctx, id, deliveryUser, user = ctx.users.canteen) =>
   request(app).post(`/api/orders/${id}/assign`).set(A(user)).send({ deliveryPersonId: String(deliveryUser.user._id) });
 const statusOf = async (id) => (await Order.findById(id)).status;
 
 describe('Full order lifecycle + status history', () => {
+  test('delivery can deliver only with the correct pickup code and wrong attempts are limited', async () => {
+    const ctx = await seed();
+    const id = await placeOrder(ctx);
+    await canteen(ctx, id, 'accept');
+    await canteen(ctx, id, 'preparing');
+    await canteen(ctx, id, 'ready');
+    await assign(ctx, id, ctx.users.delivery);
+    await delivery(id, 'pickup', ctx.users.delivery);
+
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      const wrong = await delivery(id, 'deliver', ctx.users.delivery, { pickupCode: '0000' });
+      expect(wrong.status).toBe(400);
+      expect(wrong.body.code).toBe('WRONG_PICKUP_CODE');
+    }
+    const fifth = await delivery(id, 'deliver', ctx.users.delivery, { pickupCode: '0000' });
+    expect(fifth.status).toBe(429);
+
+    const student = await request(app).get(`/api/orders/${id}`).set(A(ctx.users.student));
+    expect(student.body.order.pickupCode).toMatch(/^\d{4}$/);
+    expect((await delivery(id, 'deliver', ctx.users.delivery, { pickupCode: student.body.order.pickupCode })).status).toBe(429);
+  });
+
+  test('correct pickup code marks the order delivered and hides the code afterward', async () => {
+    const ctx = await seed();
+    const id = await placeOrder(ctx);
+    await canteen(ctx, id, 'accept');
+    await canteen(ctx, id, 'preparing');
+    await canteen(ctx, id, 'ready');
+    await assign(ctx, id, ctx.users.delivery);
+    await delivery(id, 'pickup', ctx.users.delivery);
+
+    const student = await request(app).get(`/api/orders/${id}`).set(A(ctx.users.student));
+    const code = student.body.order.pickupCode;
+    const delivered = await delivery(id, 'deliver', ctx.users.delivery, { pickupCode: code });
+    expect(delivered.status).toBe(200);
+    expect(delivered.body.order.status).toBe('DELIVERED');
+
+    const deliveryRead = await request(app).get(`/api/orders/${id}`).set(A(ctx.users.delivery));
+    expect(deliveryRead.status).toBe(200);
+    const studentAfter = await request(app).get(`/api/orders/${id}`).set(A(ctx.users.student));
+    expect(studentAfter.body.order.pickupCode).toBeUndefined();
+  });
+
+  test('student sees only the active delivery partner name and phone', async () => {
+    const ctx = await seed();
+    ctx.users.delivery.user.phone = '9876543210';
+    await ctx.users.delivery.user.save();
+    const id = await placeOrder(ctx);
+    await canteen(ctx, id, 'accept');
+    await canteen(ctx, id, 'preparing');
+    await canteen(ctx, id, 'ready');
+    await assign(ctx, id, ctx.users.delivery);
+
+    const student = await request(app).get(`/api/orders/${id}`).set(A(ctx.users.student));
+    expect(student.status).toBe(200);
+    expect(student.body.order.assignedDelivery).toMatchObject({
+      name: ctx.users.delivery.user.name,
+      phone: '9876543210',
+    });
+    expect(student.body.order.assignedDelivery.email).toBeUndefined();
+    expect(student.body.order.assignedDelivery.role).toBeUndefined();
+
+    const staff = await request(app).get(`/api/orders/${id}`).set(A(ctx.users.delivery));
+    expect(staff.body.order.assignedDelivery.phone).toBeUndefined();
+
+    await delivery(id, 'pickup', ctx.users.delivery);
+    await delivery(id, 'deliver', ctx.users.delivery);
+    const delivered = await request(app).get(`/api/orders/${id}`).set(A(ctx.users.student));
+    expect(delivered.body.order.assignedDelivery.phone).toBeUndefined();
+  });
+
+  test('order response includes payment, pickup code and ETA; only the customer sees the pickup code', async () => {
+    const ctx = await seed();
+    const response = await request(app).post('/api/orders')
+      .set(A(ctx.users.student))
+      .set('Idempotency-Key', unique('idem'))
+      .send(orderBody([{ foodId: String(ctx.food._id), quantity: 1 }], { paymentMethod: 'UPI' }));
+
+    expect(response.status).toBe(201);
+    expect(response.body.order.paymentMethod).toBe('UPI');
+    expect(response.body.order.pickupCode).toMatch(/^\d{4}$/);
+    expect(response.body.order.estimatedReadyAt).toBeTruthy();
+    const studentOrder = await request(app).get(`/api/orders/${response.body.order._id}`).set(A(ctx.users.student));
+    expect(studentOrder.status).toBe(200);
+    expect(studentOrder.body.order.pickupCode).toBe(response.body.order.pickupCode);
+    const staffOrder = await request(app).get(`/api/orders/${response.body.order._id}`).set(A(ctx.users.canteen));
+    expect(staffOrder.body.order.pickupCode).toBeUndefined();
+  });
+
+  test('closed canteen rejects new orders but allows idempotent retries of an existing order', async () => {
+    const ctx = await seed();
+    const key = unique('idem');
+    const payload = orderBody([{ foodId: String(ctx.food._id), quantity: 1 }]);
+    const first = await request(app).post('/api/orders').set(A(ctx.users.student)).set('Idempotency-Key', key).send(payload);
+    expect(first.status).toBe(201);
+    await College.findByIdAndUpdate(ctx.college._id, { canteenIsOpen: false });
+
+    const retry = await request(app).post('/api/orders').set(A(ctx.users.student)).set('Idempotency-Key', key).send(payload);
+    expect(retry.status).toBe(201);
+    expect(retry.body.order._id).toBe(first.body.order._id);
+    const closed = await request(app).post('/api/orders').set(A(ctx.users.student)).set('Idempotency-Key', unique('idem')).send(payload);
+    expect(closed.status).toBe(409);
+    expect(closed.body.message).toMatch(/currently closed/i);
+  });
+
+  test('customer can rate a delivered order once; staff and early ratings are rejected', async () => {
+    const ctx = await seed();
+    const id = await placeOrder(ctx);
+    expect((await request(app).post(`/api/orders/${id}/rating`).set(A(ctx.users.student)).send({ stars: 5 })).status).toBe(409);
+    await canteen(ctx, id, 'accept');
+    await canteen(ctx, id, 'preparing');
+    await canteen(ctx, id, 'ready');
+    await assign(ctx, id, ctx.users.delivery);
+    await delivery(id, 'pickup', ctx.users.delivery);
+    await delivery(id, 'deliver', ctx.users.delivery);
+
+    const rated = await request(app).post(`/api/orders/${id}/rating`)
+      .set(A(ctx.users.student)).send({ stars: 4, comment: 'Great lunch' });
+    expect(rated.status).toBe(200);
+    expect(rated.body.order.rating.stars).toBe(4);
+    expect(rated.body.order.rating.comment).toBe('Great lunch');
+    const ratings = await request(app).get('/api/canteen/reports/ratings').set(A(ctx.users.admin));
+    expect(ratings.status).toBe(200);
+    expect(ratings.body.ratings).toEqual([
+      expect.objectContaining({ name: 'Sandwich', averageRating: 4, ratingCount: 1 }),
+    ]);
+    expect((await request(app).post(`/api/orders/${id}/rating`).set(A(ctx.users.student)).send({ stars: 5 })).status).toBe(409);
+    expect((await request(app).post(`/api/orders/${id}/rating`).set(A(ctx.users.admin)).send({ stars: 5 })).status).toBe(403);
+  });
+
   test('PLACED -> ACCEPTED -> PREPARING -> READY -> ASSIGNED -> PICKED_UP -> DELIVERED, with a history row per change', async () => {
     const ctx = await seed();
     const id = await placeOrder(ctx);

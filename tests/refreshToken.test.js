@@ -3,11 +3,13 @@ const { app, request, createCollege, createUserDirect, login } = require('./help
 const { TENANT_ROLES } = require('../src/config/roles');
 const RefreshTokenModel = require('../src/models/RefreshToken');
 const { hashToken } = require('../src/utils/tokens');
+const firebaseIdentity = require('../src/services/firebaseIdentity');
 
 beforeAll(async () => {
   await dbSetup.connect();
 });
 afterEach(async () => {
+  jest.restoreAllMocks();
   await dbSetup.clearDatabase();
 });
 afterAll(async () => {
@@ -138,7 +140,19 @@ describe('Auth input validation', () => {
 
   test('duplicate email -> 409', async () => {
     const college = await createCollege({ code: 'DUPE1' });
-    const body = { name: 'A', email: 'dupe@test.com', password: 'Password123!', collegeCode: 'DUPE1' };
+    jest.spyOn(firebaseIdentity, 'verifyFirebaseIdentity').mockResolvedValue({
+      uid: 'dupe-firebase-uid',
+      provider: 'password',
+      email: 'dupe@test.com',
+      emailVerified: true,
+    });
+    const body = {
+      name: 'A',
+      email: 'dupe@test.com',
+      password: 'Password123!',
+      collegeCode: 'DUPE1',
+      firebaseIdToken: 'verified-firebase-token',
+    };
     expect((await request(app).post('/api/auth/register').send(body)).status).toBe(201);
     expect((await request(app).post('/api/auth/register').send(body)).status).toBe(409);
     expect(college).toBeTruthy();

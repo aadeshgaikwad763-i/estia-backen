@@ -15,6 +15,7 @@ const codeLimiter = rateLimit({
   message: { success: false, message: 'Too many code regeneration attempts. Please try again later.' },
 });
 
+router.get('/canteen-status', authenticate, ctrl.getCanteenStatus);
 router.use(authenticate, authorize('admin'));
 router.get('/me', ctrl.getMyCollege);
 router.post('/regenerate-code', codeLimiter, ctrl.regenerateCode);

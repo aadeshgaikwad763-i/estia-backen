@@ -20,6 +20,8 @@ const {
   STATUS_TIMESTAMP_FIELD,
   REASON_REQUIRED_STATUSES,
   ORDER_LIMITS,
+  ACTIVE_STATUSES,
+  TERMINAL_STATUSES,
 } = require('../config/constants');
 
 function logError(...args) {
@@ -37,12 +39,14 @@ function requireTransactionsInProduction() {
   }
 }
 
-function hashOrderRequest({ merged, location, notes }) {
+function hashOrderRequest({ merged, location, notes, paymentMethod }) {
   const items = [...merged.entries()]
     .map(([foodId, quantity]) => [String(foodId).toLowerCase(), quantity])
     .sort(([a], [b]) => a.localeCompare(b));
+  const request = { items, location, notes: notes || '' };
+  if (paymentMethod !== 'COUNTER') request.paymentMethod = paymentMethod;
   return crypto.createHash('sha256')
-    .update(JSON.stringify({ items, location, notes: notes || '' }))
+    .update(JSON.stringify(request))
     .digest('hex');
 }
 
@@ -112,7 +116,7 @@ async function nextOrderNumber(collegeId, session) {
  * Prices come ONLY from the database - nothing price-like from the client is
  * ever read.
  */
-async function createOrder({ collegeId, customer, items, location, notes, idempotencyKey }) {
+async function createOrder({ collegeId, customer, items, location, notes, idempotencyKey, paymentMethod = 'COUNTER' }) {
   // Merge duplicate foodIds so "2 x pizza" + "1 x pizza" == "3 x pizza".
   const merged = new Map();
   for (const item of items) {
@@ -126,10 +130,14 @@ async function createOrder({ collegeId, customer, items, location, notes, idempo
     }
   }
 
-  const requestHash = hashOrderRequest({ merged, location, notes });
+  const requestHash = hashOrderRequest({ merged, location, notes, paymentMethod });
   const lookup = () => findIdempotentOrder({ idempotencyKey, customer, collegeId, requestHash });
   const existing = await lookup();
   if (existing) return existing;
+
+  const college = await College.findById(collegeId).select('canteenIsOpen');
+  if (!college) throw ApiError.notFound('College not found');
+  if (college.canteenIsOpen === false) throw ApiError.conflict('The canteen is currently closed.');
 
   const ids = [...merged.keys()];
   const foods = await Food.scopedFind(collegeId, { _id: { $in: ids } });
@@ -152,6 +160,7 @@ async function createOrder({ collegeId, customer, items, location, notes, idempo
 
   let totalAmountPaise = 0;
   let itemCount = 0;
+  const prepTimeMinutes = Math.max(...ids.map((id) => foodById.get(id).prepTimeMinutes || 10));
   const lineItems = ids.map((id) => {
     const food = foodById.get(id);
     const quantity = merged.get(id);
@@ -185,6 +194,9 @@ async function createOrder({ collegeId, customer, items, location, notes, idempo
       items: lineItems,
       itemCount,
       totalAmountPaise,
+      paymentMethod,
+      pickupCode: String(crypto.randomInt(1000, 10000)),
+      estimatedReadyAt: new Date(Date.now() + prepTimeMinutes * 60 * 1000),
       location,
       notes: notes || '',
       status: ORDER_STATUS.PLACED,
@@ -236,6 +248,9 @@ async function createOrder({ collegeId, customer, items, location, notes, idempo
       items: lineItems,
       itemCount,
       totalAmountPaise,
+      paymentMethod,
+      pickupCode: String(crypto.randomInt(1000, 10000)),
+      estimatedReadyAt: new Date(Date.now() + prepTimeMinutes * 60 * 1000),
       location,
       notes: notes || '',
       status: ORDER_STATUS.PLACED,
@@ -378,6 +393,31 @@ async function transitionOrder({ collegeId, orderId, to, actor, reason }) {
   return updated;
 }
 
+async function rateOrder({ collegeId, orderId, actor, stars, comment = '' }) {
+  if (!CUSTOMER_ROLES.includes(actor.role)) throw ApiError.forbidden('Only customers can rate orders');
+  const order = await getAccessibleOrder(collegeId, orderId, actor);
+  if (order.status !== ORDER_STATUS.DELIVERED) {
+    throw ApiError.conflict('You can rate an order after it is delivered');
+  }
+  const updated = await Order.scopedFindOneAndUpdate(
+    collegeId,
+    { _id: order._id, customer: actor._id, status: ORDER_STATUS.DELIVERED, rating: null },
+    {
+      $set: {
+        rating: {
+          stars,
+          comment: comment.trim(),
+          ratedAt: new Date(),
+          ratedBy: actor._id,
+        },
+      },
+    },
+    { new: true, runValidators: true }
+  );
+  if (!updated) throw ApiError.conflict('This order has already been rated');
+  return updated;
+}
+
 // ------------------------------------------------------- delivery assignment
 /**
  * POST /api/orders/:orderId/assign  -> READY -> ASSIGNED.
@@ -473,22 +513,84 @@ async function assignDelivery({ collegeId, orderId, deliveryUserId, actor }) {
   return updated;
 }
 
+async function verifyPickupCodeAndDeliver({ collegeId, orderId, code, actor }) {
+  const order = await getAccessibleOrder(collegeId, orderId, actor);
+  if (order.status !== ORDER_STATUS.PICKED_UP) {
+    throw ApiError.conflict('This order must be picked up before delivery can be confirmed');
+  }
+
+  const secureOrder = await Order.scopedFindById(collegeId, orderId).select('+pickupCode +pickupCodeWrongAttempts');
+  if (!secureOrder) throw ApiError.notFound('Order not found');
+
+  if (!secureOrder.pickupCode) {
+    secureOrder.pickupCode = String(crypto.randomInt(1000, 10000));
+  }
+  const attempts = secureOrder.pickupCodeWrongAttempts || 0;
+  if (attempts >= 5) {
+    throw ApiError.tooManyRequests('Too many wrong pickup code attempts. Contact the canteen.');
+  }
+  if (!/^\d{4}$/.test(code || '') || code !== secureOrder.pickupCode) {
+    const updatedAttempts = attempts + 1;
+    secureOrder.pickupCodeWrongAttempts = updatedAttempts;
+    await secureOrder.save();
+    if (updatedAttempts >= 5) {
+      throw ApiError.tooManyRequests('Too many wrong pickup code attempts. Contact the canteen.');
+    }
+    const err = ApiError.badRequest('Wrong pickup code');
+    err.code = 'WRONG_PICKUP_CODE';
+    err.details = [{ field: 'pickupCode', message: `Wrong pickup code. ${5 - updatedAttempts} attempt${5 - updatedAttempts === 1 ? '' : 's'} remaining.` }];
+    throw err;
+  }
+
+  secureOrder.pickupCodeWrongAttempts = 0;
+  await secureOrder.save();
+  return transitionOrder({
+    collegeId,
+    orderId,
+    to: ORDER_STATUS.DELIVERED,
+    actor,
+  });
+}
+
 // ----------------------------------------------------------------- helpers
 async function getOrderHistory(collegeId, orderId, actor) {
   const order = await getAccessibleOrder(collegeId, orderId, actor);
   return OrderStatusHistory.scopedFind(collegeId, { order: order._id }, null, { sort: { createdAt: 1, _id: 1 } });
 }
 
-function populateOrder(query) {
-  return query
+async function populateOrder(query, { includeDeliveryContact = false, includePickupCode = false } = {}) {
+  const populated = await query
     .populate('customer', 'name role')
-    .populate('assignedDelivery', 'name')
+    .populate('assignedDelivery', includeDeliveryContact ? 'name phone' : 'name')
     .populate('assignedBy', 'name');
+
+  const orders = Array.isArray(populated) ? populated : [populated];
+  for (const order of orders) {
+    if (order?.assignedDelivery && includeDeliveryContact && !ACTIVE_STATUSES.includes(order.status)) {
+      order.assignedDelivery.phone = undefined;
+    }
+    if (order && includePickupCode && TERMINAL_STATUSES.includes(order.status)) {
+      order.pickupCode = undefined;
+    }
+  }
+  return populated;
 }
 
 // Convenience used by controllers: re-fetch with display fields populated.
-async function loadPopulated(collegeId, orderId) {
-  return populateOrder(Order.scopedFindOne(collegeId, { _id: orderId }));
+async function loadPopulated(collegeId, orderId, { includePickupCode = false, includeDeliveryContact = false } = {}) {
+  let query = Order.scopedFindOne(collegeId, { _id: orderId });
+  if (includePickupCode) query = query.select('+pickupCode');
+  const populated = await populateOrder(query, { includeDeliveryContact, includePickupCode });
+  if (populated && includePickupCode && !populated.pickupCode && !TERMINAL_STATUSES.includes(populated.status)) {
+    populated.pickupCode = String(crypto.randomInt(1000, 10000));
+    await Order.scopedFindOneAndUpdate(
+      collegeId,
+      { _id: populated._id },
+      { $set: { pickupCode: populated.pickupCode } },
+      { runValidators: true }
+    );
+  }
+  return populated;
 }
 
 module.exports = {
@@ -497,7 +599,9 @@ module.exports = {
   assignDelivery,
   getAccessibleOrder,
   getOrderHistory,
+  rateOrder,
   actorCanAccessOrder,
+  verifyPickupCodeAndDeliver,
   populateOrder,
   loadPopulated,
 };

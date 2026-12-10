@@ -3,7 +3,7 @@ const Order = require('../models/Order');
 const orders = require('../services/orderService');
 const { Validator, bodyOf, requireObjectIdParam, isPlainObject } = require('../utils/validate');
 const { parsePagination, paginationMeta } = require('../utils/pagination');
-const { ORDER_STATUS, ALL_ORDER_STATUSES, ALL_LOCATION_KINDS, ORDER_LIMITS } = require('../config/constants');
+const { ORDER_STATUS, ALL_ORDER_STATUSES, ALL_LOCATION_KINDS, ORDER_LIMITS, CUSTOMER_ROLES } = require('../config/constants');
 
 function parseItems(v, body) {
   const raw = body.items;
@@ -87,6 +87,7 @@ const createOrder = asyncHandler(async (req, res) => {
   const items = parseItems(v, body);
   const location = parseLocation(v, body);
   const notes = v.string(body, 'notes', { max: 300 });
+  const paymentMethod = v.oneOf(body, 'paymentMethod', ['COUNTER', 'UPI']) || 'COUNTER';
   v.done();
 
   const created = await orders.createOrder({
@@ -95,9 +96,13 @@ const createOrder = asyncHandler(async (req, res) => {
     items,
     location,
     notes,
+    paymentMethod,
     idempotencyKey,
   });
-  const order = await orders.loadPopulated(req.tenant.collegeId, created._id);
+  const order = await orders.loadPopulated(req.tenant.collegeId, created._id, {
+    includePickupCode: true,
+    includeDeliveryContact: true,
+  });
   res.status(201).json({ success: true, order });
 });
 
@@ -113,7 +118,8 @@ const listMyOrders = asyncHandler(async (req, res) => {
 
   const [list, total] = await Promise.all([
     orders.populateOrder(
-      Order.scopedFind(req.tenant.collegeId, filter, null, { sort: { createdAt: -1, _id: -1 }, skip, limit })
+      Order.scopedFind(req.tenant.collegeId, filter, null, { sort: { createdAt: -1, _id: -1 }, skip, limit }),
+      { includeDeliveryContact: CUSTOMER_ROLES.includes(req.user.role) }
     ),
     Order.scopedCount(req.tenant.collegeId, filter),
   ]);
@@ -125,7 +131,10 @@ const listMyOrders = asyncHandler(async (req, res) => {
 const getOrder = asyncHandler(async (req, res) => {
   requireObjectIdParam(req.params.id);
   const accessible = await orders.getAccessibleOrder(req.tenant.collegeId, req.params.id, req.user);
-  const order = await orders.loadPopulated(req.tenant.collegeId, accessible._id);
+  const order = await orders.loadPopulated(req.tenant.collegeId, accessible._id, {
+    includePickupCode: CUSTOMER_ROLES.includes(req.user.role),
+    includeDeliveryContact: CUSTOMER_ROLES.includes(req.user.role),
+  });
   res.json({ success: true, order });
 });
 
@@ -152,7 +161,31 @@ const cancelOrder = asyncHandler(async (req, res) => {
     actor: req.user,
     reason,
   });
-  const order = await orders.loadPopulated(req.tenant.collegeId, updated._id);
+  const order = await orders.loadPopulated(req.tenant.collegeId, updated._id, {
+    includePickupCode: CUSTOMER_ROLES.includes(req.user.role),
+    includeDeliveryContact: CUSTOMER_ROLES.includes(req.user.role),
+  });
+  res.json({ success: true, order });
+});
+
+const rateOrder = asyncHandler(async (req, res) => {
+  requireObjectIdParam(req.params.id);
+  const body = bodyOf(req);
+  const v = new Validator();
+  const stars = v.int(body, 'stars', { required: true, min: 1, max: 5 });
+  const comment = v.string(body, 'comment', { min: 0, max: 500 });
+  v.done();
+  const updated = await orders.rateOrder({
+    collegeId: req.tenant.collegeId,
+    orderId: req.params.id,
+    actor: req.user,
+    stars,
+    comment: comment || '',
+  });
+  const order = await orders.loadPopulated(req.tenant.collegeId, updated._id, {
+    includePickupCode: true,
+    includeDeliveryContact: true,
+  });
   res.json({ success: true, order });
 });
 
@@ -178,5 +211,5 @@ const assignDelivery = asyncHandler(async (req, res) => {
   res.json({ success: true, order });
 });
 
-module.exports = { createOrder, listMyOrders, getOrder, getOrderHistory, cancelOrder, assignDelivery };
+module.exports = { createOrder, listMyOrders, getOrder, getOrderHistory, cancelOrder, rateOrder, assignDelivery };
 

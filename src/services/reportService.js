@@ -123,4 +123,26 @@ async function getFoodStats(collegeId, { from, to, limit = 10 } = {}) {
   }));
 }
 
-module.exports = { getDashboard, getSalesReport, getFoodStats };
+async function getFoodRatings(collegeId) {
+  const rows = await Order.scopedAggregate(collegeId, [
+    { $match: { status: ORDER_STATUS.DELIVERED, 'rating.stars': { $gte: 1 } } },
+    { $unwind: '$items' },
+    {
+      $group: {
+        _id: '$items.food',
+        name: { $last: '$items.name' },
+        average: { $avg: '$rating.stars' },
+        ratingCount: { $sum: 1 },
+      },
+    },
+    { $sort: { ratingCount: -1, _id: 1 } },
+  ]);
+  return rows.map((row) => ({
+    foodId: row._id,
+    name: row.name,
+    averageRating: Math.round(row.average * 10) / 10,
+    ratingCount: row.ratingCount,
+  }));
+}
+
+module.exports = { getDashboard, getSalesReport, getFoodStats, getFoodRatings };

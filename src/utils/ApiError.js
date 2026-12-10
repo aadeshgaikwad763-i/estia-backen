@@ -25,6 +25,9 @@ class ApiError extends Error {
   static unavailable(message = 'Service temporarily unavailable') {
     return new ApiError(503, message);
   }
+  static tooManyRequests(message = 'Too many requests') {
+    return new ApiError(429, message);
+  }
 }
 
 module.exports = ApiError;

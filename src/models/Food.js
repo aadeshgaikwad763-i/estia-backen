@@ -20,6 +20,8 @@ const foodSchema = new mongoose.Schema(
     image: { type: String, trim: true, maxlength: 500, default: '' },
     category: { type: mongoose.Schema.Types.ObjectId, ref: 'FoodCategory', required: true },
     isAvailable: { type: Boolean, default: true },
+    isLowStock: { type: Boolean, default: false },
+    prepTimeMinutes: { type: Number, min: 1, max: 240, default: 10 },
     createdBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
     updatedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
   },

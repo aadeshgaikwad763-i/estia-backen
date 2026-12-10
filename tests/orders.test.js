@@ -34,7 +34,9 @@ describe('Order creation and server-side totals', () => {
       { totalAmount: 1, total: 1, status: 'DELIVERED', customer: 'someone-else' }
     );
     expect(res.status).toBe(201);
+    expect(res.body.success).toBe(true);
     const o = res.body.order;
+    expect(o.id).toBe(String(o._id));
     expect(o.totalAmount).toBe(459.75); // 2*49.50 + 3*120.25
     expect(o.itemCount).toBe(5);
     expect(o.status).toBe('PLACED');

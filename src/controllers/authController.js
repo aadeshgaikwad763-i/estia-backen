@@ -19,11 +19,11 @@ const { supportsTransactions, withTransaction } = require('../utils/mongoTransac
 const firebaseIdentity = require('../services/firebaseIdentity');
 const { trialBlock } = require('../services/collegeTrial');
 
-const FIREBASE_PROVIDERS = ['phone', 'google'];
+const FIREBASE_PROVIDERS = ['google'];
 
 function getFirebaseMethods(user) {
   const providers = new Set((user.firebaseAuth || []).flatMap((identity) => identity.providers));
-  return { phone: providers.has('phone'), google: providers.has('google') };
+  return { google: providers.has('google') };
 }
 
 function logAdminUserAuditError(...args) {
@@ -68,7 +68,13 @@ const register = asyncHandler(async (req, res) => {
   const email = v.email(body, 'email', { required: true });
   const password = v.secret(body, 'password', { required: true, min: 8, max: 128 });
   const collegeCode = v.string(body, 'collegeCode', { required: true, max: 20 });
+  const firebaseIdToken = v.string(body, 'firebaseIdToken', { required: true, max: 8192 });
   v.done();
+
+  const identity = await firebaseIdentity.verifyFirebaseIdentity(firebaseIdToken, 'password');
+  if (identity.email !== email) {
+    throw ApiError.unauthorized('The verified Firebase email must match the registration email');
+  }
 
   const college = await College.findOne({ code: collegeCode.toUpperCase(), isActive: true });
   if (!college) {
@@ -103,7 +109,18 @@ const register = asyncHandler(async (req, res) => {
     role: TENANT_ROLES.STUDENT, // forced - see comment above
     college: college._id,
     approvalStatus: college.requireStudentApproval ? 'pending' : 'approved',
+    emailVerified: identity.emailVerified,
+    firebaseAuth: [{ uid: identity.uid, providers: ['password'] }],
   });
+  if (!identity.emailVerified) {
+    res.status(202).json({
+      success: true,
+      verificationRequired: true,
+      message: 'Check your inbox and verify your email before signing in.',
+      user: user.toSafeJSON(),
+    });
+    return;
+  }
   if (college.requireStudentApproval) {
     res.status(202).json({
       success: true,
@@ -140,6 +157,16 @@ const createStaff = asyncHandler(async (req, res) => {
   const email = v.email(body, 'email', { required: true });
   const password = v.secret(body, 'password', { required: true, min: 8, max: 128 });
   const role = v.oneOf(body, 'role', ADMIN_CREATABLE_ROLES, { required: true });
+  let phone;
+  if (body.phone !== undefined && body.phone !== '') {
+    phone = v.string(body, 'phone', {
+      required: false,
+      min: 10,
+      max: 10,
+      pattern: /^[6-9]\d{9}$/,
+      patternMessage: 'phone must be a valid 10-digit Indian mobile number',
+    });
+  }
   v.done();
 
   const existing = await User.findOne({ email });
@@ -155,6 +182,7 @@ const createStaff = asyncHandler(async (req, res) => {
     role,
     college: req.tenant.collegeId, // NEVER req.body.collegeId
   };
+  if (phone) userData.phone = phone;
   const audit = (created, session) => AdminAuditLog.scopedCreate(req.tenant.collegeId, {
     actor: req.user._id,
     target: created._id,
@@ -216,12 +244,11 @@ const login = asyncHandler(async (req, res) => {
   if (!ok) throw invalidCreds();
   if (!user.isActive) throw ApiError.unauthorized('Account is deactivated');
   if (!user.college || !user.college.isActive) throw ApiError.unauthorized('College is deactivated');
-  if (user.approvalStatus === 'pending') {
-    const err = ApiError.forbidden('Waiting for approval by your college admin');
-    err.code = 'PENDING_APPROVAL';
+  if (user.emailVerified === false) {
+    const err = ApiError.forbidden('Please verify your email before signing in');
+    err.code = 'EMAIL_NOT_VERIFIED';
     throw err;
   }
-  if (user.approvalStatus === 'rejected') throw ApiError.forbidden('Your account was rejected by your college admin');
   if (user.approvalStatus === 'pending') {
     const err = ApiError.forbidden('Waiting for approval by your college admin');
     err.code = 'PENDING_APPROVAL';
@@ -258,6 +285,11 @@ const firebaseLogin = asyncHandler(async (req, res) => {
   }
   if (!user.isActive) throw ApiError.unauthorized('Account is deactivated');
   if (!user.college || !user.college.isActive) throw ApiError.unauthorized('College is deactivated');
+  if (user.emailVerified === false) {
+    const err = ApiError.forbidden('Please verify your email before signing in');
+    err.code = 'EMAIL_NOT_VERIFIED';
+    throw err;
+  }
 
   user.lastLoginAt = new Date();
   await user.save();
@@ -294,7 +326,7 @@ const linkFirebaseIdentity = asyncHandler(async (req, res) => {
 
   const providerOwner = user.firebaseAuth.find((entry) => entry.providers.includes(provider));
   if (providerOwner && providerOwner.uid !== identity.uid) {
-    throw ApiError.conflict(`A different ${provider === 'google' ? 'Google account' : 'phone number'} is already linked`);
+    throw ApiError.conflict('A different Google account is already linked');
   }
 
   let linkedIdentity = user.firebaseAuth.find((entry) => entry.uid === identity.uid);
@@ -303,7 +335,7 @@ const linkFirebaseIdentity = asyncHandler(async (req, res) => {
     linkedIdentity = user.firebaseAuth[user.firebaseAuth.length - 1];
   }
   if (!linkedIdentity.providers.includes(provider)) linkedIdentity.providers.push(provider);
-  if (identity.phoneNumber) linkedIdentity.phoneNumber = identity.phoneNumber;
+  if (identity.email === user.email) user.emailVerified = true;
 
   try {
     await user.save();
@@ -324,6 +356,47 @@ const getLinkedFirebaseMethods = asyncHandler(async (req, res) => {
   const user = await User.findById(req.user._id).select('+firebaseAuth');
   if (!user || !user.isActive) throw ApiError.unauthorized('Account is no longer active');
   res.json({ success: true, methods: getFirebaseMethods(user) });
+});
+
+const verifyEmail = asyncHandler(async (req, res) => {
+  const v = new Validator();
+  const idToken = v.string(bodyOf(req), 'idToken', { required: true, max: 8192 });
+  v.done();
+
+  const identity = await firebaseIdentity.verifyEmailVerificationToken(idToken);
+  const user = await User.findOne({
+    email: identity.email,
+    'firebaseAuth.uid': identity.uid,
+  }).select('+firebaseAuth').populate('college');
+  const linkedIdentity = user?.firebaseAuth.find(
+    (entry) => entry.uid === identity.uid && entry.providers.includes('password')
+  );
+  if (!user || !linkedIdentity) {
+    throw ApiError.unauthorized('This verified email is not linked to an ESTIA account');
+  }
+  if (!user.isActive) throw ApiError.unauthorized('Account is deactivated');
+  if (!user.college || !user.college.isActive) throw ApiError.unauthorized('College is deactivated');
+  if (user.approvalStatus === 'rejected') {
+    throw ApiError.forbidden('Your account was rejected by your college admin');
+  }
+
+  user.emailVerified = true;
+  await user.save();
+
+  if (user.approvalStatus === 'pending') {
+    res.status(202).json({
+      success: true,
+      pendingApproval: true,
+      message: 'Your email is verified. Waiting for approval by your college admin.',
+      user: user.toSafeJSON(),
+    });
+    return;
+  }
+
+  user.lastLoginAt = new Date();
+  await user.save();
+  const tokens = await issueTokenPair(user, { createdByIp: req.ip });
+  res.json({ success: true, user: user.toSafeJSON(), ...tokens });
 });
 
 /**
@@ -383,6 +456,11 @@ const refresh = asyncHandler(async (req, res) => {
     throw err;
   }
   if (user.approvalStatus === 'rejected') throw ApiError.forbidden('Your account was rejected by your college admin');
+  if (user.emailVerified === false) {
+    const err = ApiError.forbidden('Please verify your email before signing in');
+    err.code = 'EMAIL_NOT_VERIFIED';
+    throw err;
+  }
 
   let tokens;
   try {
@@ -436,14 +514,31 @@ const me = asyncHandler(async (req, res) => {
 
 /**
  * PATCH /api/auth/me  (authenticate) - profile management.
- * Only `name` is editable. email, role and college can never be changed here.
+ * Name and delivery-staff phone are editable. email, role and college can
+ * never be changed here.
  */
 const updateMe = asyncHandler(async (req, res) => {
   const body = bodyOf(req);
   const v = new Validator();
   const name = v.string(body, 'name', { required: true, max: 100 });
+  let phone;
+  if (req.user.role === TENANT_ROLES.DELIVERY && body.phone !== undefined) {
+    if (body.phone === '') {
+      phone = null;
+    } else {
+      phone = v.string(body, 'phone', {
+        required: false,
+        min: 10,
+        max: 10,
+        pattern: /^[6-9]\d{9}$/,
+        patternMessage: 'phone must be a valid 10-digit Indian mobile number',
+      });
+    }
+  }
   v.done();
   req.user.name = name;
+  if (phone === null) req.user.phone = undefined;
+  else if (phone !== undefined) req.user.phone = phone;
   await req.user.save();
   res.json({ success: true, user: req.user.toSafeJSON() });
 });
@@ -489,6 +584,7 @@ module.exports = {
   firebaseLogin,
   linkFirebaseIdentity,
   getLinkedFirebaseMethods,
+  verifyEmail,
   refresh,
   logout,
   logoutAll,

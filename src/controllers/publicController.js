@@ -25,20 +25,16 @@ const registerCollege = asyncHandler(async (req, res) => {
   }
   v.done();
 
-  const identity = await firebaseIdentity.verifyFirebaseIdentity(firebaseIdToken, 'phone');
-  if (!identity.phoneNumber) throw ApiError.unauthorized('A verified mobile number is required');
+  const identity = await firebaseIdentity.verifyFirebaseIdentity(firebaseIdToken, 'password');
+  if (identity.email !== email) {
+    throw ApiError.unauthorized('The verified Firebase email must match the registration email');
+  }
 
   if (await User.findOne({ email })) {
     throw ApiError.conflict('An account with this email already exists');
   }
   if (await User.findOne({ 'firebaseAuth.uid': identity.uid })) {
-    throw ApiError.conflict('This phone number is already linked to an ESTIA account');
-  }
-  if (await College.findOne({ ownerPhone: identity.phoneNumber })) {
-    throw ApiError.conflict('This phone number already owns a college');
-  }
-  if (await User.findOne({ 'firebaseAuth.phoneNumber': identity.phoneNumber })) {
-    throw ApiError.conflict('This phone number is already linked to an ESTIA account');
+    throw ApiError.conflict('This Firebase identity is already linked to an ESTIA account');
   }
 
   const normalizedName = collegeName.toLowerCase().replace(/\s+/g, ' ').trim();
@@ -66,7 +62,6 @@ const registerCollege = asyncHandler(async (req, res) => {
       name: collegeName,
       code,
       city,
-      ownerPhone: identity.phoneNumber,
       ownerEmail: email,
       requireStudentApproval: false,
       activated: false,
@@ -87,23 +82,32 @@ const registerCollege = asyncHandler(async (req, res) => {
         college: college._id,
         platformRole: null,
         approvalStatus: 'approved',
-        firebaseAuth: [{ uid: identity.uid, providers: ['phone'], phoneNumber: identity.phoneNumber }],
+        emailVerified: identity.emailVerified,
+        firebaseAuth: [{ uid: identity.uid, providers: ['password'] }],
       });
     } catch (error) {
       await College.deleteOne({ _id: college._id });
-      if (error.code === 11000) throw ApiError.conflict('This email or phone number is already used');
+      if (error.code === 11000) throw ApiError.conflict('This email or Firebase identity is already used');
       throw error;
     }
 
     admin.college = college;
-    const tokens = await issueTokenPair(admin, { createdByIp: req.ip });
-    res.status(201).json({
+    const response = {
       success: true,
-      accessToken: tokens.accessToken,
-      refreshToken: tokens.refreshToken,
       user: admin.toSafeJSON(),
       college: { id: college._id, name: college.name, code: college.code },
-    });
+    };
+    if (!identity.emailVerified) {
+      res.status(202).json({
+        ...response,
+        verificationRequired: true,
+        message: 'Check your inbox and verify your email before signing in.',
+      });
+      return;
+    }
+
+    const tokens = await issueTokenPair(admin, { createdByIp: req.ip });
+    res.status(201).json({ ...response, ...tokens });
   } catch (error) {
     if (college) {
       await College.deleteOne({ _id: college._id });

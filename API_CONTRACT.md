@@ -80,17 +80,25 @@ emails, passwords < 8 or > 128 chars, objects like `{"$ne": null}` return
 `400` with field details (previously some of these produced `500`).
 
 ### POST /api/auth/register  (public)
-Creates a **student** in the college identified by `collegeCode` and logs them in.
+Creates a **student** in the college identified by `collegeCode`. Requires a Firebase email/password ID token. If the Firebase email is not verified yet, the account is created without issuing session tokens.
 ```json
 // request
-{ "name": "Aarav Shah", "email": "aarav@example.com", "password": "Password123!", "collegeCode": "DEMO" }
+{ "name": "Aarav Shah", "email": "aarav@example.com", "password": "Password123!", "collegeCode": "DEMO", "firebaseIdToken": "<Firebase ID token>" }
 // 201
 { "success": true,
   "user": { "id": "665f...", "name": "Aarav Shah", "email": "aarav@example.com", "role": "student",
-            "college": "665e...", "isActive": true, "createdAt": "2026-03-10T06:30:00.000Z" },
+            "college": "665e...", "isActive": true, "emailVerified": true, "createdAt": "2026-03-10T06:30:00.000Z" },
   "accessToken": "eyJ...", "refreshToken": "9f2c...", "family": "ab12..." }
+// 202 when verification is required
+{ "success": true, "verificationRequired": true, "message": "Check your inbox and verify your email before signing in." }
 ```
-Errors: 400 validation / unknown college code · 409 email already registered.
+Errors: 400 validation / unknown college code · 401 invalid Firebase identity or email mismatch · 409 email already registered. Accounts with unverified emails are blocked from login and authenticated endpoints. Admin-created staff retain the verified default.
+
+### POST /api/auth/email/verify  (public, rate-limited)
+Verifies the Firebase email-verification ID token for an existing password-linked ESTIA account. Issues a session after verification unless the student is awaiting college approval.
+```json
+{ "idToken": "<Firebase ID token with email_verified=true>" }
+```
 
 ### POST /api/auth/login  (public)
 ```json
@@ -102,21 +110,21 @@ Errors: 400 · 401 `Invalid email or password` / deactivated account or college.
 ### POST /api/auth/firebase/login  (public, rate-limited)
 Verifies a Firebase ID token, then logs in only an ESTIA account that has already linked that Firebase identity and provider. This endpoint never creates an ESTIA account and ignores client-supplied roles.
 ```json
-{ "provider": "phone", "idToken": "<Firebase ID token>" }
-// provider is "phone" or "google"
+{ "provider": "google", "idToken": "<Firebase ID token>" }
+// provider is "google"
 // 200 -> same user/accessToken/refreshToken response as /api/auth/login
 ```
 Errors: 400 invalid request · 401 invalid, unlinked, inactive or provider-mismatched identity · 503 Firebase configuration/provider unavailable.
 
 ### GET /api/auth/firebase/methods  (any logged-in user)
 Returns only the current account's linked-method flags:
-`{ "success": true, "methods": { "phone": false, "google": true } }`.
+`{ "success": true, "methods": { "google": true } }`.
 
 ### POST /api/auth/firebase/link  (any logged-in user, rate-limited)
 Links a verified Firebase identity to the current account. Requires both the existing ESTIA session and the provider ID token. A provider identity or verified Google email already owned by another ESTIA account is rejected; retries of the same link are safe.
 ```json
 { "provider": "google", "idToken": "<Firebase ID token>" }
-// 200 -> { "success": true, "methods": { "phone": false, "google": true } }
+// 200 -> { "success": true, "methods": { "google": true } }
 ```
 This endpoint never accepts or changes `role`, email, college or password.
 
@@ -131,6 +139,10 @@ Errors: 400 missing/not a string · 401 invalid, already used (family revoked), 
 ### POST /api/auth/logout  (public)  `{ "refreshToken": "..." }` -> `{ "success": true, "message": "Logged out" }`
 ### POST /api/auth/logout-all  (any logged-in user) -> `{ "success": true, "message": "All sessions revoked" }`
 ### GET /api/auth/me  (any logged-in user) -> `{ "success": true, "user": { ... } }`
+### POST /api/auth/push-token  (any logged-in user) `{ "token": "<FCM device token>" }` → `{ "success": true }`
+### DELETE /api/auth/push-token  (any logged-in user) `{ "token": "<FCM device token>" }` → `{ "success": true }`
+Push tokens are stored only on the authenticated user's tenant-scoped User record and are never returned by user APIs.
+Native Android delivery requires the matching Firebase project's `google-services.json` in `app/android/app/` (do not commit it); the backend requires `FIREBASE_PROJECT_ID` and Firebase Application Default Credentials to send FCM messages.
 
 ### POST /api/auth/staff  (role: admin) — create teacher/admin/canteen/delivery in the admin's OWN college
 ```json
@@ -364,10 +376,14 @@ Max 25 distinct items per order · quantity 1–20 per item (after merging dupli
   ],
   "itemCount": 5,
   "totalAmount": 459.75,
+  "paymentMethod": "COUNTER",
+  "estimatedReadyAt": "2026-03-10T06:40:00.000Z",
   "location": { "building": "Main Block", "floor": "2", "room": "Lab 3", "kind": "lab", "name": "Lab 3", "notes": "Knock twice", "instructions": "Knock twice" },
   "notes": "Less spicy please",
   "status": "PLACED",
   "statusUpdatedAt": "2026-03-10T06:30:00.000Z",
+  "pickupCode": "4821",
+  "rating": null,
   "assignedDelivery": null,
   "assignedAt": null,
   "assignedBy": null,
@@ -405,21 +421,22 @@ Returns `{ success, constants: { roles, orderStatuses, terminalStatuses, activeS
 ### DELETE /api/categories/:id  (canteen, admin) → `{ "success": true, "message": "Category deleted" }` · **409** while foods still use it.
 
 ### GET /api/foods  (any role) — paginated
-Query: `search` (name/description, case-insensitive, literal text) · `categoryId` · `available=true|false` (**staff only**; others always see only available) · `sort=newest|oldest|price_asc|price_desc|name` · `page` · `limit`.
+Query: `search` (name/description, case-insensitive, literal text) · `categoryId` · `available=true|false` (**staff only**) · `sort=newest|oldest|price_asc|price_desc|name` · `page` · `limit`. Students can see unavailable items marked `isAvailable: false`; order creation still rejects sold-out items.
 ```json
 { "success": true,
   "foods": [ { "_id": "6650...", "id": "6650...", "college": "...", "name": "Veg Sandwich", "description": "Grilled",
                "price": 49.5, "image": "https://cdn.example.com/s.jpg", "category": { "_id": "...", "name": "Snacks" },
-               "isAvailable": true, "createdBy": "...", "createdAt": "...", "updatedAt": "..." } ],
+               "isAvailable": true, "isLowStock": false, "prepTimeMinutes": 10,
+               "createdBy": "...", "createdAt": "...", "updatedAt": "..." } ],
   "pagination": { "page": 1, "limit": 20, "total": 1, "totalPages": 1 } }
 ```
-### GET /api/foods/:id  (any role) → `{ success, food }` · 404 if missing, other college, or (for non-staff) unavailable.
+### GET /api/foods/:id  (any role) → `{ success, food }` · 404 if missing or other college.
 ### POST /api/foods  (canteen, admin)
 ```json
 { "name": "Veg Sandwich", "description": "Grilled", "price": 49.5, "image": "https://cdn.example.com/s.jpg",
-  "categoryId": "665f...", "isAvailable": true }
+  "categoryId": "665f...", "isAvailable": true, "isLowStock": false, "prepTimeMinutes": 10 }
 ```
-Required: `name` (≤100), `price` (> 0, ≤ 10000, ≤ 2 decimals; number or numeric string), `categoryId` (must exist in your college). Optional: `description` (≤500), `image` (http(s) URL or `/path`), `isAvailable` (default true).
+Required: `name` (≤100), `price` (> 0, ≤ 10000, ≤ 2 decimals; number or numeric string), `categoryId` (must exist in your college). Optional: `description` (≤500), `image` (http(s) URL or `/path`), `isAvailable` (default true), `isLowStock` (default false; manual staff flag), `prepTimeMinutes` (1–240, default 10).
 → **201** `{ success, food }` · 400 field errors · 409 duplicate name in college.
 ### PUT /api/foods/:id  (canteen, admin) — send only changed fields (≥ 1) → `{ success, food }`. `"description": ""` / `"image": ""` clear them.
 ### PATCH /api/foods/:id/availability  (canteen, admin) `{ "isAvailable": false }` → `{ success, food }`
@@ -434,9 +451,9 @@ Reuse the same key and identical order payload when retrying an uncertain reques
 ```json
 { "items": [ { "foodId": "6650...", "quantity": 2 }, { "foodId": "6651...", "quantity": 3 } ],
   "location": { "kind": "lab", "name": "Lab 3", "notes": "Back door" },
-  "notes": "Less spicy please" }
+"notes": "Less spicy please", "paymentMethod": "COUNTER" }
 ```
-→ **201** `{ "success": true, "order": <Order> }` with `status: "PLACED"`, server-computed `totalAmount`, price snapshot, next `orderNumber`.
+`paymentMethod` is optional (`COUNTER` default; `UPI` is a recorded choice, not a payment processor). → **201** `{ "success": true, "order": <Order> }` with `status: "PLACED"`, server-computed `totalAmount`, price snapshot, next `orderNumber`, student-only 4-digit `pickupCode`, and `estimatedReadyAt` based on the longest item's prep time. A closed canteen returns **409**. Existing identical idempotent retries remain valid if the canteen closes after placement.
 Duplicate `foodId` lines are merged. Errors: 400 (validation, unknown food) · **409** `Not available right now: <names>` · 403 other roles.
 Order and initial history creation, and later order status/history changes, use MongoDB transactions on replica-set or sharded deployments. Standalone development MongoDB uses compensating writes for order history.
 
@@ -445,7 +462,7 @@ Query: `status` (any order status), `page`, `limit` → `{ success, orders: [<Or
 
 ### GET /api/orders/:id
 Student/teacher → only their own · canteen/admin → any order in their college · delivery → only if assigned to them. Otherwise **404**.
-→ `{ "success": true, "order": <Order> }`
+→ `{ "success": true, "order": <Order> }`. `pickupCode` is included only for the owning student/teacher while the order is active (not delivered, rejected or cancelled); it is never exposed to staff or delivery.
 
 ### GET /api/orders/:id/history   (same visibility)
 → `{ "success": true, "history": [ <history rows, oldest first> ] }`
@@ -453,6 +470,9 @@ Student/teacher → only their own · canteen/admin → any order in their colle
 ### POST /api/orders/:id/cancel  (student, teacher, canteen, admin)
 `{ "reason": "Changed my mind" }` (optional, ≤ 300) → `{ success, order }` with `status: "CANCELLED"`.
 Customer: own order, only while `PLACED`, else **409**. Staff: `PLACED`…`ASSIGNED`. Delivery: 403.
+
+### POST /api/orders/:id/rating  (student, teacher)
+`{ "stars": 1..5, "comment": "optional, ≤ 500 characters" }` → `{ "success": true, "order": <Order> }`. Only the owner may rate a **DELIVERED** order, once; early/duplicate ratings return **409**.
 
 ---------------------------------------------------------------------
 ## 12. Canteen / Admin APIs  (roles: canteen, admin — all others 403)
@@ -510,8 +530,8 @@ Assignment details → `{ "success": true, "order": <Order> }` (customer name, `
 
 ### POST /api/delivery/orders/:id/pickup   body optional `{ "reason" }`
 ASSIGNED → PICKED_UP. 409 if the order is not ASSIGNED. 404 if it is not assigned to you. Notifies customer.
-### POST /api/delivery/orders/:id/deliver   body optional `{ "reason" }`
-PICKED_UP → DELIVERED. 409 if not picked up. Notifies customer. Both return `{ success, order }`.
+### POST /api/delivery/orders/:id/deliver   body `{ "pickupCode": "4821" }`
+PICKED_UP → DELIVERED only when the 4-digit code matches the order. A missing or wrong code returns 400; five wrong attempts lock verification with 429. The code is never returned in delivery API responses. 409 if not picked up. Notifies customer. Both return `{ success, order }`.
 
 ### GET /api/delivery/history — paginated
 Orders I delivered, newest first → `{ success, orders, pagination }`
@@ -583,6 +603,9 @@ Counts only DELIVERED orders of your college, grouped by delivery time in IST. `
 ### GET /api/canteen/reports/foods?from=&to=&limit=10   (canteen | admin)
 Best sellers among DELIVERED orders → `{ "success": true, "foods": [ { "foodId": "...", "name": "Sandwich", "quantitySold": 30, "revenue": 1500 } ] }`
 
+### GET /api/canteen/reports/ratings  (canteen | admin)
+Average customer rating by item → `{ "success": true, "ratings": [ { "foodId": "...", "name": "Sandwich", "averageRating": 4.5, "ratingCount": 12 } ] }`.
+
 ## 16. Rules for adding any further module
 
 1. Model your collection the way `src/models/Notice.js` is modeled: a
@@ -612,11 +635,12 @@ clients resolve the relative path against the server origin. Storage dir = `UPLO
 
 - `POST /api/public/colleges/register` (public, rate limited): body
   `{ collegeName, city, adminName, email, password, firebaseIdToken, confirmDuplicateName? }`.
-  Verifies a fresh Firebase phone token server-side and creates a self-trial college plus its admin.
+  Verifies a fresh Firebase email/password token server-side and creates a self-trial college plus its admin. Unverified email returns `202 verificationRequired`; the admin must verify before receiving a session.
   Duplicate-name confirmation is returned with machine code `COLLEGE_NAME_EXISTS`.
-- `GET /api/college/me` (admin): returns college details and trial counters.
+- `GET /api/college/me` (admin): returns college details, canteen open state/timings, and trial counters.
+- `GET /api/college/canteen-status` (any authenticated tenant role): returns `{ isOpen, openingTime, closingTime }`.
 - `POST /api/college/regenerate-code` (admin, 5/hour): replaces the college code immediately.
-- `PATCH /api/college/settings` (admin): body `{ requireStudentApproval }`.
+- `PATCH /api/college/settings` (admin): accepts any of `{ requireStudentApproval, canteenIsOpen, canteenOpeningTime, canteenClosingTime }`; times must be 24-hour `HH:mm`.
 - `GET /api/users?approvalStatus=pending` (admin), `POST /api/users/:id/approve`,
   `POST /api/users/:id/reject`.
 - `GET /api/platform/overview`, `GET /api/platform/colleges`, and

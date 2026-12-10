@@ -11,6 +11,7 @@ router.use(authenticate, authorize(...STAFF_ROLES));
 router.get('/dashboard', ctrl.dashboard);
 router.get('/reports/sales', ctrl.salesReport);
 router.get('/reports/foods', ctrl.foodReport);
+router.get('/reports/ratings', ctrl.foodRatings);
 router.get('/orders', ctrl.listOrders);
 router.get('/delivery-staff', ctrl.listDeliveryStaff);
 router.post('/orders/:id/accept', ctrl.acceptOrder);

@@ -40,8 +40,8 @@ async function assertCategoryExists(collegeId, categoryId) {
 }
 
 // GET /api/foods?search=&categoryId=&available=&sort=&page=&limit=
-// Customers (student/teacher) and delivery only ever see AVAILABLE items.
-// canteen/admin see everything and may filter with ?available=true|false.
+// Students can see unavailable items so the menu can explain sold-out items;
+// order creation still validates availability server-side.
 const listFoods = asyncHandler(async (req, res) => {
   const { collegeId } = req.tenant;
   const q = req.query;
@@ -59,8 +59,7 @@ const listFoods = asyncHandler(async (req, res) => {
     const rx = new RegExp(escapeRegex(search), 'i');
     filter.$or = [{ name: rx }, { description: rx }];
   }
-  if (!isStaff(req)) filter.isAvailable = true;
-  else if (available !== undefined) filter.isAvailable = available;
+  if (isStaff(req) && available !== undefined) filter.isAvailable = available;
 
   const [foods, total] = await Promise.all([
     Food.scopedFind(collegeId, filter, null, { sort: SORTS[sort], skip, limit }).populate('category', 'name'),
@@ -74,8 +73,7 @@ const listFoods = asyncHandler(async (req, res) => {
 const getFood = asyncHandler(async (req, res) => {
   requireObjectIdParam(req.params.id);
   const food = await Food.scopedFindById(req.tenant.collegeId, req.params.id).populate('category', 'name');
-  // Unavailable items are invisible (404) to non-staff.
-  if (!food || (!isStaff(req) && !food.isAvailable)) throw ApiError.notFound('Food not found');
+  if (!food) throw ApiError.notFound('Food not found');
   res.json({ success: true, food });
 });
 
@@ -89,6 +87,8 @@ const createFood = asyncHandler(async (req, res) => {
   const image = v.imageRef(body, 'image');
   const categoryId = v.objectId(body, 'categoryId', { required: true });
   const isAvailable = v.boolean(body, 'isAvailable');
+  const isLowStock = v.boolean(body, 'isLowStock');
+  const prepTimeMinutes = v.int(body, 'prepTimeMinutes', { min: 1, max: 240 });
   v.done();
 
   const { collegeId } = req.tenant;
@@ -102,6 +102,8 @@ const createFood = asyncHandler(async (req, res) => {
     image: image || '',
     category: categoryId,
     isAvailable: isAvailable === undefined ? true : isAvailable,
+    isLowStock: isLowStock === undefined ? false : isLowStock,
+    prepTimeMinutes: prepTimeMinutes === undefined ? 10 : prepTimeMinutes,
     createdBy: req.user._id,
   });
   await food.populate('category', 'name');
@@ -119,6 +121,8 @@ const updateFood = asyncHandler(async (req, res) => {
   const image = v.imageRef(body, 'image');
   const categoryId = v.objectId(body, 'categoryId');
   const isAvailable = v.boolean(body, 'isAvailable');
+  const isLowStock = v.boolean(body, 'isLowStock');
+  const prepTimeMinutes = v.int(body, 'prepTimeMinutes', { min: 1, max: 240 });
   v.done();
 
   const update = {};
@@ -133,6 +137,8 @@ const updateFood = asyncHandler(async (req, res) => {
   else if (body.image === '') update.image = '';
   if (categoryId !== undefined) update.category = categoryId;
   if (isAvailable !== undefined) update.isAvailable = isAvailable;
+  if (isLowStock !== undefined) update.isLowStock = isLowStock;
+  if (prepTimeMinutes !== undefined) update.prepTimeMinutes = prepTimeMinutes;
   if (Object.keys(update).length === 0) throw ApiError.badRequest('No updatable fields supplied');
 
   const { collegeId } = req.tenant;

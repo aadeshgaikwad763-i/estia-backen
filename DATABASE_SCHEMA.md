@@ -24,11 +24,12 @@ existing order.
 ## Collections
 
 ### College
-`name`, `code` (unique, upper-case), `address`, `isActive`, ts.
+`name`, `code` (unique, upper-case), `address`, `isActive`, `canteenIsOpen` (default true), `canteenOpeningTime`/`canteenClosingTime` (`HH:mm`), ts.
 
 ### User  *(tenant-owned)*
 `name`, `email` (unique), `passwordHash` (never selected), `role` ∈ student|teacher|admin|canteen|delivery,
-`platformRole` (null | platform_admin), `college`→College, `isActive`, ts.
+`platformRole` (null | platform_admin), `college`→College, `emailVerified`, `isActive`, `pushTokens` (hidden FCM tokens), ts.
+Public registrations require a verified email before login or authenticated API access. Staff created through `/auth/staff` retain the default verified state.
 
 ### RefreshToken
 `user`→User, `college`→College, `tokenHash` (unique), `family`, `expiresAt` (TTL), `revokedAt`, `replacedByTokenHash`, `createdByIp`, ts.
@@ -54,6 +55,8 @@ Unique: `(college, nameKey)`.
 | image | String ≤500 | http(s) URL or `/path` |
 | category | ObjectId→FoodCategory | required |
 | isAvailable | Boolean | default true |
+| isLowStock | Boolean | manual staff-facing flag; no stock count or automatic decrement |
+| prepTimeMinutes | Number | 1–240; default 10 |
 | createdBy / updatedBy | ObjectId→User | |
 
 ### Order  *(tenant-owned)* — the shared model
@@ -65,6 +68,10 @@ Unique: `(college, nameKey)`.
 | items[] | `{ food, name, unitPricePaise, quantity, lineTotalPaise }` | price snapshot; ≥1 item |
 | itemCount | Number | sum of quantities |
 | totalAmountPaise | Number | server-computed |
+| paymentMethod | enum | `COUNTER` (default) or `UPI`; records the user's choice |
+| pickupCode | String | four-digit code; hidden from non-customer reads |
+| estimatedReadyAt | Date | estimated from the longest line-item prep time |
+| rating | `{ stars, comment, ratedAt, ratedBy }` | optional; customer can rate once after delivery |
 | location | `{ building, floor, room, kind: lab\|room, name, notes, instructions }` | delivery destination (`room` or `name` required; `notes` = `instructions`) |
 | notes | String ≤300 | customer note |
 | status | enum | see API_CONTRACT §8; default `PLACED` |

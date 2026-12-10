@@ -44,6 +44,16 @@ const orderItemSchema = new mongoose.Schema(
   }
 );
 
+const ratingSchema = new mongoose.Schema(
+  {
+    stars: { type: Number, required: true, min: 1, max: 5 },
+    comment: { type: String, trim: true, maxlength: 500, default: '' },
+    ratedAt: { type: Date, required: true },
+    ratedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
+  },
+  { _id: false }
+);
+
 const locationSchema = new mongoose.Schema(
   {
     kind: { type: String, enum: ALL_LOCATION_KINDS, default: 'room' },
@@ -72,6 +82,11 @@ const orderSchema = new mongoose.Schema(
     },
     itemCount: { type: Number, required: true, min: 1 }, // total quantity across items
     totalAmountPaise: { type: Number, required: true, min: 1 }, // computed on the SERVER only
+    paymentMethod: { type: String, enum: ['COUNTER', 'UPI'], default: 'COUNTER' },
+    pickupCode: { type: String, select: false, match: /^\d{4}$/ },
+    pickupCodeWrongAttempts: { type: Number, default: 0, min: 0, max: 5, select: false },
+    estimatedReadyAt: { type: Date, default: null },
+    rating: { type: ratingSchema, default: null },
 
     location: { type: locationSchema, required: true },
     notes: { type: String, trim: true, maxlength: 300, default: '' },

@@ -1,4 +1,6 @@
 const Notification = require('../models/Notification');
+const User = require('../models/User');
+const { getFirebaseMessaging } = require('./firebaseIdentity');
 const env = require('../config/env');
 const { ORDER_STATUS, NOTIFICATION_TYPE, STATUS_TO_NOTIFICATION_TYPE } = require('../config/constants');
 
@@ -17,6 +19,45 @@ async function safeCreate(collegeId, data) {
       console.error('[notification] failed to create notification:', err.message);
     }
     return null;
+  }
+}
+
+async function safePush(collegeId, recipientId, copy, order, notification) {
+  try {
+    const user = await User.scopedFindById(collegeId, recipientId).select('+pushTokens');
+    if (!user || !user.pushTokens || user.pushTokens.length === 0) return;
+    const tokens = [...new Set(user.pushTokens)];
+    const response = await getFirebaseMessaging().sendEachForMulticast({
+      tokens,
+      notification: { title: copy.title, body: copy.message },
+      data: {
+        orderId: String(order._id),
+        notificationId: String(notification._id),
+        notificationType: notification.type,
+        role: user.role,
+      },
+    });
+    const invalidTokens = response.responses.reduce((invalid, result, index) => {
+      if (
+        !result.success &&
+        ['messaging/invalid-registration-token', 'messaging/registration-token-not-registered'].includes(result.error?.code)
+      ) {
+        invalid.push(tokens[index]);
+      }
+      return invalid;
+    }, []);
+    if (invalidTokens.length > 0) {
+      await User.scopedFindOneAndUpdate(
+        collegeId,
+        { _id: user._id },
+        { $pull: { pushTokens: { $in: invalidTokens } } }
+      );
+    }
+  } catch (err) {
+    if (env.nodeEnv !== 'test') {
+      // eslint-disable-next-line no-console
+      console.error('[notification] push delivery failed:', err.code || err.message);
+    }
   }
 }
 
@@ -65,35 +106,52 @@ async function notifyStatusChange(collegeId, order, newStatus, { reason, actorId
   // Don't notify someone about an action they performed themselves (a customer
   // cancelling their own order).
   if (!actorId || String(order.customer) !== String(actorId)) {
-    await safeCreate(collegeId, { recipient: order.customer, type, title, message, order: order._id });
+    const notification = await safeCreate(collegeId, { recipient: order.customer, type, title, message, order: order._id });
+    if (notification) await safePush(collegeId, order.customer, { title, message }, order, notification);
   }
 
   if (newStatus === ORDER_STATUS.CANCELLED && order.assignedDelivery) {
-    await safeCreate(collegeId, {
-      recipient: order.assignedDelivery,
-      type,
+    const deliveryCopy = {
       title,
       message: `Order ${order.orderNumber} assigned to you was cancelled${reason ? `: ${reason}` : '.'}`,
+    };
+    const notification = await safeCreate(collegeId, {
+      recipient: order.assignedDelivery,
+      type,
+      ...deliveryCopy,
       order: order._id,
     });
+    if (notification) await safePush(collegeId, order.assignedDelivery, deliveryCopy, order, notification);
   }
 }
 
 async function notifyDeliveryAssigned(collegeId, order) {
-  await safeCreate(collegeId, {
-    recipient: order.assignedDelivery,
-    type: NOTIFICATION_TYPE.DELIVERY_ASSIGNED,
+  const deliveryCopy = {
     title: 'New delivery assigned',
     message: `You have been assigned order ${order.orderNumber}.`,
+  };
+  const deliveryNotification = await safeCreate(collegeId, {
+    recipient: order.assignedDelivery,
+    type: NOTIFICATION_TYPE.DELIVERY_ASSIGNED,
+    ...deliveryCopy,
     order: order._id,
   });
-  await safeCreate(collegeId, {
-    recipient: order.customer,
-    type: NOTIFICATION_TYPE.DELIVERY_ASSIGNED,
+  if (deliveryNotification) {
+    await safePush(collegeId, order.assignedDelivery, deliveryCopy, order, deliveryNotification);
+  }
+  const customerCopy = {
     title: 'Delivery person assigned',
     message: `A delivery person has been assigned to your order ${order.orderNumber}.`,
+  };
+  const customerNotification = await safeCreate(collegeId, {
+    recipient: order.customer,
+    type: NOTIFICATION_TYPE.DELIVERY_ASSIGNED,
+    ...customerCopy,
     order: order._id,
   });
+  if (customerNotification) {
+    await safePush(collegeId, order.customer, customerCopy, order, customerNotification);
+  }
 }
 
 module.exports = { notifyStatusChange, notifyDeliveryAssigned };

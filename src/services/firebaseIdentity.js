@@ -43,6 +43,10 @@ function getFirebaseAuth() {
   return admin.auth(getFirebaseApp());
 }
 
+function getFirebaseMessaging() {
+  return admin.messaging(getFirebaseApp());
+}
+
 /** Firebase Storage bucket (only when FIREBASE_STORAGE_BUCKET is configured). */
 function getStorageBucket() {
   if (!env.firebaseStorageBucket) throw ApiError.unavailable('Firebase Storage is not configured on the server');
@@ -50,6 +54,10 @@ function getStorageBucket() {
 }
 
 async function verifyFirebaseIdentity(idToken, provider) {
+  if (!['google', 'password'].includes(provider)) {
+    throw ApiError.unauthorized('The Firebase sign-in method is not supported');
+  }
+
   let claims;
   try {
     claims = await getFirebaseAuth().verifyIdToken(idToken, true);
@@ -71,31 +79,54 @@ async function verifyFirebaseIdentity(idToken, provider) {
     throw ApiError.unauthorized('Verification has expired. Please verify again.');
   }
 
-  const expectedProvider = provider === 'google' ? 'google.com' : 'phone';
+  const expectedProvider = provider === 'google' ? 'google.com' : 'password';
   if (claims.firebase?.sign_in_provider !== expectedProvider || typeof claims.uid !== 'string' || !claims.uid) {
     throw ApiError.unauthorized('The Firebase identity does not match the selected sign-in method');
   }
 
-  if (provider === 'google') {
-    if (claims.email_verified !== true || typeof claims.email !== 'string' || !claims.email.trim()) {
-      throw ApiError.unauthorized('A verified Google identity is required');
-    }
-    return {
-      uid: claims.uid,
-      provider,
-      email: claims.email.trim().toLowerCase(),
-    };
+  if (typeof claims.email !== 'string' || !claims.email.trim()) {
+    throw ApiError.unauthorized('A verified email identity is required');
   }
-
-  if (typeof claims.phone_number !== 'string' || !/^\+[1-9]\d{7,14}$/.test(claims.phone_number)) {
-    throw ApiError.unauthorized('A verified mobile number is required');
+  if (provider === 'google' && claims.email_verified !== true) {
+    throw ApiError.unauthorized('A verified Google identity is required');
   }
 
   return {
     uid: claims.uid,
     provider,
-    phoneNumber: claims.phone_number,
+    email: claims.email.trim().toLowerCase(),
+    emailVerified: claims.email_verified === true,
   };
 }
 
-module.exports = { verifyFirebaseIdentity, getStorageBucket };
+async function verifyEmailVerificationToken(idToken) {
+  let claims;
+  try {
+    claims = await getFirebaseAuth().verifyIdToken(idToken, true);
+  } catch (error) {
+    if (error.isApiError === true) throw error;
+    if (INVALID_TOKEN_CODES.has(error.code)) {
+      throw ApiError.unauthorized('Invalid or expired Firebase identity token');
+    }
+    if (env.nodeEnv !== 'test') {
+      // eslint-disable-next-line no-console
+      console.error('[firebase-auth] token verification failed:', error.code || error.name);
+    }
+    throw ApiError.unavailable('Firebase identity verification is temporarily unavailable');
+  }
+
+  if (
+    claims.firebase?.sign_in_provider !== 'password'
+    || typeof claims.uid !== 'string'
+    || !claims.uid
+    || claims.email_verified !== true
+    || typeof claims.email !== 'string'
+    || !claims.email.trim()
+  ) {
+    throw ApiError.unauthorized('A verified email identity is required');
+  }
+
+  return { uid: claims.uid, email: claims.email.trim().toLowerCase() };
+}
+
+module.exports = { verifyFirebaseIdentity, verifyEmailVerificationToken, getFirebaseMessaging, getStorageBucket };
