@@ -1,5 +1,6 @@
 const ApiError = require('../utils/ApiError');
 const crypto = require('crypto');
+const mongoose = require('mongoose');
 const env = require('../config/env');
 const Food = require('../models/Food');
 const Order = require('../models/Order');
@@ -22,6 +23,7 @@ const {
   ORDER_LIMITS,
   ACTIVE_STATUSES,
   TERMINAL_STATUSES,
+  DELIVERY_ACTIVE_STATUSES,
 } = require('../config/constants');
 
 function logError(...args) {
@@ -390,6 +392,19 @@ async function transitionOrder({ collegeId, orderId, to, actor, reason }) {
   }
 
   await notifications.notifyStatusChange(collegeId, updated, to, { reason: cleanReason, actorId: actor._id });
+
+  // READY -> hand the order to a free delivery person straight away. A delivered/cancelled
+  // assignment frees its delivery person, so waiting READY orders get another chance.
+  try {
+    if (to === ORDER_STATUS.READY) {
+      const assigned = await autoAssignOrder(collegeId, updated._id, actor);
+      if (assigned) return assigned;
+    } else if (updated.assignedDelivery && (to === ORDER_STATUS.DELIVERED || to === ORDER_STATUS.CANCELLED)) {
+      await assignPendingOrders(collegeId);
+    }
+  } catch (err) {
+    logError('[order] auto-assign failed', err.message);
+  }
   return updated;
 }
 
@@ -420,32 +435,12 @@ async function rateOrder({ collegeId, orderId, actor, stars, comment = '' }) {
 
 // ------------------------------------------------------- delivery assignment
 /**
- * POST /api/orders/:orderId/assign  -> READY -> ASSIGNED.
- * Rules: staff only (route), order must be READY and unassigned, delivery
- * person must be an ACTIVE delivery-role user of the SAME college (the tenant
- * scoped lookup guarantees the college match).
+ * The ONE atomic READY -> ASSIGNED write, shared by manual and automatic assignment.
+ * The compare-and-set on `assignedDelivery: null` + `status: READY` guarantees an order
+ * never gets two delivery people and two callers never both win.
+ * `assignedBy` is null for automatic assignments.
  */
-async function assignDelivery({ collegeId, orderId, deliveryUserId, actor }) {
-  const order = await Order.scopedFindById(collegeId, orderId);
-  if (!order) throw ApiError.notFound('Order not found');
-
-  const deliveryUser = await User.scopedFindOne(collegeId, {
-    _id: deliveryUserId,
-    role: TENANT_ROLES.DELIVERY,
-    isActive: true,
-  });
-  if (!deliveryUser) throw ApiError.notFound('Delivery person not found');
-
-  if (order.assignedDelivery) {
-    throw ApiError.conflict('This order already has a delivery person assigned');
-  }
-  if (!ASSIGNABLE_STATUSES.includes(order.status)) {
-    throw ApiError.conflict(
-      `A delivery person can only be assigned when the order is READY (current status: ${order.status})`
-    );
-  }
-  assertTransitionAllowed({ from: order.status, to: ORDER_STATUS.ASSIGNED, role: actor.role });
-
+async function commitAssignment({ collegeId, order, deliveryUser, assignedBy, changedBy, changedByRole, reason }) {
   const now = new Date();
   let updated;
   const writeWithHistory = async (session) => {
@@ -458,7 +453,7 @@ async function assignDelivery({ collegeId, orderId, deliveryUserId, actor }) {
           statusUpdatedAt: now,
           assignedDelivery: deliveryUser._id,
           assignedAt: now,
-          assignedBy: actor._id,
+          assignedBy,
         },
       },
       session ? { session } : {}
@@ -471,9 +466,9 @@ async function assignDelivery({ collegeId, orderId, deliveryUserId, actor }) {
       order: updated._id,
       fromStatus: ORDER_STATUS.READY,
       toStatus: ORDER_STATUS.ASSIGNED,
-      changedBy: actor._id,
-      changedByRole: actor.role,
-      reason: '',
+      changedBy,
+      changedByRole,
+      reason,
     }, session ? { session } : {});
     return updated;
   };
@@ -509,8 +504,163 @@ async function assignDelivery({ collegeId, orderId, deliveryUserId, actor }) {
     }
   }
 
+  return updated;
+}
+
+/**
+ * POST /api/orders/:orderId/assign  -> READY -> ASSIGNED.
+ * Rules: staff only (route), order must be READY and unassigned, delivery
+ * person must be an ACTIVE delivery-role user of the SAME college (the tenant
+ * scoped lookup guarantees the college match).
+ */
+async function assignDelivery({ collegeId, orderId, deliveryUserId, actor }) {
+  const order = await Order.scopedFindById(collegeId, orderId);
+  if (!order) throw ApiError.notFound('Order not found');
+
+  const deliveryUser = await User.scopedFindOne(collegeId, {
+    _id: deliveryUserId,
+    role: TENANT_ROLES.DELIVERY,
+    isActive: true,
+  });
+  if (!deliveryUser) throw ApiError.notFound('Delivery person not found');
+
+  if (order.assignedDelivery) {
+    throw ApiError.conflict('This order already has a delivery person assigned');
+  }
+  if (!ASSIGNABLE_STATUSES.includes(order.status)) {
+    throw ApiError.conflict(
+      `A delivery person can only be assigned when the order is READY (current status: ${order.status})`
+    );
+  }
+  assertTransitionAllowed({ from: order.status, to: ORDER_STATUS.ASSIGNED, role: actor.role });
+
+  const updated = await commitAssignment({
+    collegeId,
+    order,
+    deliveryUser,
+    assignedBy: actor._id,
+    changedBy: actor._id,
+    changedByRole: actor.role,
+    reason: '',
+  });
+
   await notifications.notifyDeliveryAssigned(collegeId, updated);
   return updated;
+}
+
+/**
+ * Orders the delivery people best-suited first: fewest active (ASSIGNED / PICKED_UP) orders,
+ * ties broken by who has been idle the longest (last assignment/pickup/delivery, or account
+ * creation if they never had one). Pure - `stats` rows are { _id, active, lastActivityAt }.
+ */
+function rankDeliveryPartners(partners, stats) {
+  const byId = new Map(stats.map((row) => [String(row._id), row]));
+  return partners
+    .map((partner) => {
+      const row = byId.get(String(partner._id));
+      return { partner, active: row?.active || 0, idleSince: new Date(row?.lastActivityAt || partner.createdAt).getTime() };
+    })
+    .sort((a, b) => a.active - b.active || a.idleSince - b.idleSince || String(a.partner._id).localeCompare(String(b.partner._id)))
+    .map((entry) => entry.partner);
+}
+
+/** The best available delivery person of the college (active + approved), or null if there is none. */
+async function pickDeliveryPartner(collegeId) {
+  const partners = await User.scopedFind(collegeId, {
+    role: TENANT_ROLES.DELIVERY,
+    isActive: true,
+    approvalStatus: { $nin: ['pending', 'rejected'] },
+  }).select('createdAt');
+  if (partners.length === 0) return null;
+  const stats = await Order.aggregate([
+    { $match: { college: new mongoose.Types.ObjectId(String(collegeId)), assignedDelivery: { $in: partners.map((p) => p._id) } } },
+    {
+      $group: {
+        _id: '$assignedDelivery',
+        active: { $sum: { $cond: [{ $in: ['$status', [...DELIVERY_ACTIVE_STATUSES]] }, 1, 0] } },
+        lastActivityAt: { $max: { $max: ['$assignedAt', '$pickedUpAt', '$deliveredAt'] } },
+      },
+    },
+  ]);
+  return rankDeliveryPartners(partners, stats)[0];
+}
+
+/**
+ * Automatically assigns ONE unassigned READY order to the best available delivery person.
+ * Returns the updated order, or null if nothing was assigned (feature off, order no longer
+ * READY/unassigned, nobody available, or another request won the race). `actor` is whoever
+ * made the order READY; when omitted (background sweep) that person is read from the history.
+ */
+async function autoAssignOrder(collegeId, orderId, actor) {
+  if (!env.autoAssignDelivery) return null;
+  const order = await Order.scopedFindOne(collegeId, { _id: orderId, status: ORDER_STATUS.READY, assignedDelivery: null });
+  if (!order) return null;
+  const deliveryUser = await pickDeliveryPartner(collegeId);
+  if (!deliveryUser) return null;
+
+  let by = actor && { id: actor._id, role: actor.role };
+  if (!by) {
+    const ready = await OrderStatusHistory.scopedFindOne(collegeId, { order: order._id, toStatus: ORDER_STATUS.READY });
+    if (!ready) return null;
+    by = { id: ready.changedBy, role: ready.changedByRole };
+  }
+
+  let updated;
+  try {
+    updated = await commitAssignment({
+      collegeId,
+      order,
+      deliveryUser,
+      assignedBy: null, // null = assigned automatically
+      changedBy: by.id,
+      changedByRole: by.role,
+      reason: 'Auto-assigned',
+    });
+  } catch (err) {
+    if (err.statusCode === 409) return null; // someone else assigned / changed it first
+    throw err;
+  }
+  await notifications.notifyDeliveryAssigned(collegeId, updated);
+  return updated;
+}
+
+/**
+ * Retries assignment for every unassigned READY order (oldest first) of one college, or of all
+ * colleges when `collegeId` is omitted (background sweep). Returns how many orders were assigned.
+ */
+async function assignPendingOrders(collegeId) {
+  if (!env.autoAssignDelivery) return 0;
+  const filter = { status: ORDER_STATUS.READY, assignedDelivery: null };
+  if (collegeId) filter.college = collegeId;
+  // System job: it deliberately spans tenants, but every assignment below is college-scoped.
+  const waiting = await Order.find(filter).sort({ readyAt: 1, _id: 1 }).limit(200).select('college');
+  const noPartner = new Set();
+  let assigned = 0;
+  for (const { _id, college } of waiting) {
+    if (noPartner.has(String(college))) continue;
+    const updated = await autoAssignOrder(college, _id); // eslint-disable-line no-await-in-loop
+    if (updated) assigned += 1;
+    else if (!(await pickDeliveryPartner(college))) noPartner.add(String(college)); // eslint-disable-line no-await-in-loop
+  }
+  return assigned;
+}
+
+/** Starts the periodic check for unassigned READY orders. Returns the timer (call clearInterval to stop). */
+function startAutoAssignLoop(intervalMs = env.autoAssignIntervalMs) {
+  let running = false;
+  const timer = setInterval(async () => {
+    if (running) return;
+    running = true;
+    try {
+      await assignPendingOrders();
+    } catch (err) {
+      logError('[order] auto-assign sweep failed', err.message);
+    } finally {
+      running = false;
+    }
+  }, intervalMs);
+  timer.unref();
+  return timer;
 }
 
 async function verifyPickupCodeAndDeliver({ collegeId, orderId, code, actor }) {
@@ -597,6 +747,10 @@ module.exports = {
   createOrder,
   transitionOrder,
   assignDelivery,
+  autoAssignOrder,
+  assignPendingOrders,
+  startAutoAssignLoop,
+  rankDeliveryPartners,
   getAccessibleOrder,
   getOrderHistory,
   rateOrder,
@@ -605,3 +759,4 @@ module.exports = {
   populateOrder,
   loadPopulated,
 };
+

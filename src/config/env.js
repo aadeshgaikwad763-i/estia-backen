@@ -79,6 +79,11 @@ const env = {
   trialStudentLimit: parseInt(process.env.TRIAL_STUDENT_LIMIT || '50', 10),
   idleCollegeCleanupDays: parseInt(process.env.IDLE_COLLEGE_CLEANUP_DAYS || '90', 10),
 
+  // Automatic delivery-partner assignment when an order becomes READY. The background sweep that retries
+  // unassigned READY orders runs every AUTO_ASSIGN_INTERVAL_MS (kept between 30 and 60 seconds).
+  autoAssignDelivery: process.env.AUTO_ASSIGN_DELIVERY !== 'false',
+  autoAssignIntervalMs: Math.min(60000, Math.max(30000, parseInt(process.env.AUTO_ASSIGN_INTERVAL_MS, 10) || 30000)),
+
   bcryptSaltRounds: parseInt(process.env.BCRYPT_SALT_ROUNDS || '12', 10),
 
   platformAdminEmail: process.env.PLATFORM_ADMIN_EMAIL,

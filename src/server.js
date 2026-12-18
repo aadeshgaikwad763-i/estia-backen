@@ -1,6 +1,7 @@
 const app = require('./app');
 const env = require('./config/env');
 const { connectDB, disconnectDB } = require('./config/db');
+const { startAutoAssignLoop } = require('./services/orderService');
 
 async function start() {
   await connectDB();
@@ -9,11 +10,15 @@ async function start() {
     console.log(`ESTIA backend listening on port ${env.port} [${env.nodeEnv}]`);
   });
 
+  // Retry assignment of READY orders that had no delivery person available.
+  const autoAssignTimer = env.autoAssignDelivery ? startAutoAssignLoop() : null;
+
   // Graceful shutdown: stop taking requests, let in-flight ones finish, close DB.
   let shuttingDown = false;
   async function shutdown(signal) {
     if (shuttingDown) return;
     shuttingDown = true;
+    if (autoAssignTimer) clearInterval(autoAssignTimer);
     // eslint-disable-next-line no-console
     console.log(`${signal} received, shutting down`);
     const force = setTimeout(() => process.exit(1), 10000);

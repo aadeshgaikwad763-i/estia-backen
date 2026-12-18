@@ -3,10 +3,11 @@ const ApiError = require('../utils/ApiError');
 const AdminAuditLog = require('../models/AdminAuditLog');
 const College = require('../models/College');
 const User = require('../models/User');
-const { ALL_TENANT_ROLES } = require('../config/roles');
+const { ALL_TENANT_ROLES, TENANT_ROLES } = require('../config/roles');
 const { Validator, bodyOf, requireObjectIdParam } = require('../utils/validate');
 const { parsePagination, paginationMeta, escapeRegex } = require('../utils/pagination');
 const { withTransaction } = require('../utils/mongoTransactions');
+const orders = require('../services/orderService');
 
 const PATCHABLE_FIELDS = new Set(['name', 'email', 'role']);
 
@@ -172,6 +173,8 @@ const setUserActive = asyncHandler(async (req, res) => {
     updates: { isActive },
     action: isActive ? 'USER_ACTIVATED' : 'USER_DEACTIVATED',
   });
+  // A re-activated delivery person is available again: retry READY orders that had nobody.
+  if (isActive && user.role === TENANT_ROLES.DELIVERY) orders.assignPendingOrders(req.tenant.collegeId).catch(() => {});
   res.json({ success: true, user: user.toSafeJSON() });
 });
 

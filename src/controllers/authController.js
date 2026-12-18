@@ -18,8 +18,15 @@ const { Validator, bodyOf } = require('../utils/validate');
 const { supportsTransactions, withTransaction } = require('../utils/mongoTransactions');
 const firebaseIdentity = require('../services/firebaseIdentity');
 const { trialBlock } = require('../services/collegeTrial');
+const orders = require('../services/orderService');
 
 const FIREBASE_PROVIDERS = ['google'];
+
+// A delivery person signing in has come online: give READY orders that had nobody a fresh chance.
+function retryAutoAssignOnLogin(user) {
+  if (user.role !== TENANT_ROLES.DELIVERY) return;
+  orders.assignPendingOrders(user.college._id || user.college).catch(() => {});
+}
 
 function getFirebaseMethods(user) {
   const providers = new Set((user.firebaseAuth || []).flatMap((identity) => identity.providers));
@@ -258,6 +265,7 @@ const login = asyncHandler(async (req, res) => {
 
   user.lastLoginAt = new Date();
   await user.save();
+  retryAutoAssignOnLogin(user);
 
   const tokens = await issueTokenPair(user, { createdByIp: req.ip });
 
@@ -293,6 +301,7 @@ const firebaseLogin = asyncHandler(async (req, res) => {
 
   user.lastLoginAt = new Date();
   await user.save();
+  retryAutoAssignOnLogin(user);
   const tokens = await issueTokenPair(user, { createdByIp: req.ip });
   res.json({ success: true, user: user.toSafeJSON(), ...tokens });
 });
@@ -395,6 +404,7 @@ const verifyEmail = asyncHandler(async (req, res) => {
 
   user.lastLoginAt = new Date();
   await user.save();
+  retryAutoAssignOnLogin(user);
   const tokens = await issueTokenPair(user, { createdByIp: req.ip });
   res.json({ success: true, user: user.toSafeJSON(), ...tokens });
 });

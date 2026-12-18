@@ -7,3 +7,5 @@ process.env.BCRYPT_SALT_ROUNDS = process.env.BCRYPT_SALT_ROUNDS || '4';
 // (and then 401s) part-way through the suite. dotenv never overrides variables
 // that are already set, so pinning it here makes the suite independent of .env.
 process.env.AUTH_RATE_LIMIT_MAX = '100000';
+// Existing suites assign delivery people by hand; autoAssign.test.js switches the feature on for itself.
+process.env.AUTO_ASSIGN_DELIVERY = 'false';
